@@ -1,4 +1,10 @@
 
+> **This is the bdpub fork of [iprak/winix](https://github.com/iprak/winix).** It tracks upstream releases;
+> local changes are tagged `vX.Y.Z-bd.N` (e.g. `v2.0.3-bd.1` = upstream v2.0.3, unchanged).
+> Install via Home Assistant → Settings → Marketplace → *Add from a GitHub link* →
+> `https://github.com/bdpub/winix`. Don't install this alongside the upstream integration (both use the `winix` domain).
+> All credit to the upstream author (iprak); licensed MIT like the original.
+
 ![GitHub Release](https://img.shields.io/github/v/release/iprak/winix)
 [![License](https://img.shields.io/packagist/l/phplicengine/bitly)](https://packagist.org/packages/phplicengine/bitly)
 <a href="https://buymeacoffee.com/leolite1q" target="_blank"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" height="20px"></a>
