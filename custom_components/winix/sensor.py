@@ -62,6 +62,22 @@ def get_operating_time_attr(
     }
 
 
+def get_air_quality(state: dict[str, str], wrapper: WinixDeviceWrapper) -> StateType:
+    """Return the purifier's own air quality reading (A05: 01 good, 02 fair, 03 poor).
+
+    This is the dust-sensor level behind the colored air quality light on the unit.
+    The driver already receives it but no entity exposed it.
+    """
+    raw = wrapper.get_raw_state() or {}
+    value = raw.get("A05")
+    if value is None:
+        return None
+    try:
+        return str(int(value))
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class WinixSensorEntityDescription(SensorEntityDescription):
     """Describe Winix sensor entity."""
@@ -82,6 +98,15 @@ SENSOR_DESCRIPTIONS: tuple[WinixSensorEntityDescription, ...] = (
         value_fn=get_filter_life,
         exists_fn=lambda device: device.is_air_purifier,
         extra_state_attributes_fn=get_operating_time_attr,
+    ),
+    WinixSensorEntityDescription(
+        key="air_quality",
+        translation_key="air_quality",
+        device_class=SensorDeviceClass.ENUM,
+        options=["1", "2", "3"],
+        value_fn=get_air_quality,
+        exists_fn=lambda device: device.is_air_purifier
+        and "A05" in (device.get_raw_state() or {}),
     ),
     WinixSensorEntityDescription(
         device_class=SensorDeviceClass.DURATION,
