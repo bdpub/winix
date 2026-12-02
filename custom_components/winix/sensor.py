@@ -65,7 +65,8 @@ def get_operating_time_attr(
 def get_air_quality(state: dict[str, str], wrapper: WinixDeviceWrapper) -> StateType:
     """Return the purifier's own air quality reading (A05: 01 good, 02 fair, 03 poor).
 
-    This is the dust-sensor level behind the colored air quality light on the unit.
+    On the C909 this follows the odor (gas) sensor, which drives the colored light
+    bar on the unit; the C909 has no particle sensor.
     The driver already receives it but no entity exposed it.
     """
     raw = wrapper.get_raw_state() or {}
