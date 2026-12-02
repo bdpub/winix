@@ -36,6 +36,17 @@
               "Manual (PlasmaWave off)": "Manual (PlasmaWave off)",
               "Sleep": "Sleep"
             }
+          },
+          "airflow": {
+            "name": "Airflow",
+            "state": {
+              "low": "Low",
+              "medium": "Medium",
+              "high": "High",
+              "turbo": "Turbo",
+              "sleep": "Sleep",
+              "super": "Super"
+            }
           }
         }
       }

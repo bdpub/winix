@@ -383,7 +383,8 @@ class WinixDeviceWrapper:
 
         if self.is_air_purifier:
             if mode == MODE_AUTO:
-                if self._auto:
+                # Auto at sleep airflow (dark room, or after Sleep was selected) still needs the command
+                if self._auto and not self._sleep:
                     return
                 self._auto = True
                 self._manual = False

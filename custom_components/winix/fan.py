@@ -114,6 +114,12 @@ class WinixPurifier(WinixEntity, FanEntity):
         return None
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Current airflow (low/medium/high/turbo/sleep), also in Auto, where it is otherwise hidden."""
+        state = self.device_wrapper.get_state()
+        return {ATTR_AIRFLOW: state.get(ATTR_AIRFLOW) if state else None}
+
+    @property
     def is_on(self) -> bool:
         """Return true if switch is on."""
         LOGGER.debug(
@@ -143,14 +149,16 @@ class WinixPurifier(WinixEntity, FanEntity):
         state = self.device_wrapper.get_state()
         if state is None:
             return None
-        if self.device_wrapper.is_sleep:
-            return PRESET_MODE_SLEEP
+        # Auto first: in Auto the unit drops to sleep airflow by itself when the room is dark
+        # (light sensor), and that is still Auto. The airflow attribute shows the sleep speed.
         if self.device_wrapper.is_auto:
             return (
                 PRESET_MODE_AUTO
                 if self.device_wrapper.is_plasma_on
                 else PRESET_MODE_AUTO_PLASMA_OFF
             )
+        if self.device_wrapper.is_sleep:
+            return PRESET_MODE_SLEEP
         if self.device_wrapper.is_manual:
             return (
                 PRESET_MODE_MANUAL

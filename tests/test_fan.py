@@ -200,6 +200,9 @@ def test_device_percentage(state, is_sleep, is_auto, expected) -> None:
         ({}, False, False, False, False, False, None),
         ({}, False, True, False, True, False, PRESET_MODE_AUTO),
         ({}, False, True, False, False, True, PRESET_MODE_AUTO_PLASMA_OFF),
+        # Auto at sleep airflow (dark room) is still Auto
+        ({}, True, True, False, True, False, PRESET_MODE_AUTO),
+        ({}, True, True, False, False, True, PRESET_MODE_AUTO_PLASMA_OFF),
         ({}, False, False, True, True, False, PRESET_MODE_MANUAL),
         ({}, False, False, True, False, True, PRESET_MODE_MANUAL_PLASMA_OFF),
     ],

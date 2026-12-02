@@ -227,6 +227,20 @@ async def test_async_set_mode_auto() -> None:
         assert auto.call_count == 1
 
 
+async def test_async_set_mode_auto_from_sleep_airflow() -> None:
+    """Auto at sleep airflow (dark room or after Sleep) must still send the auto command."""
+
+    with patch(f"{AirPurifierDriver_TypeName}.auto") as auto:
+        wrapper = build_mock_wrapper()
+        wrapper._auto = True  # noqa: SLF001
+        wrapper._sleep = True  # noqa: SLF001
+
+        await wrapper.async_set_mode(MODE_AUTO)
+        assert auto.call_count == 1
+        assert wrapper.is_auto
+        assert not wrapper.is_sleep
+
+
 async def test_async_plasmawave_on_off() -> None:
     """Test turning plasmawave on."""
 
