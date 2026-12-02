@@ -30,21 +30,21 @@
         "state_attributes": {
           "preset_mode": {
             "state": {
-              "Auto": "Auto",
-              "Auto (PlasmaWave off)": "Auto (PlasmaWave off)",
-              "Manual": "Manual",
-              "Manual (PlasmaWave off)": "Manual (PlasmaWave off)",
+              "Auto": "Auto + PlasmaWave",
+              "Auto (PlasmaWave off)": "Auto",
+              "Manual": "Manual + PlasmaWave",
+              "Manual (PlasmaWave off)": "Manual",
               "Sleep": "Sleep"
             }
           },
           "airflow": {
-            "name": "Airflow",
+            "name": "Speed",
             "state": {
-              "low": "Low",
-              "medium": "Medium",
-              "high": "High",
+              "low": "Low speed",
+              "medium": "Medium speed",
+              "high": "High speed",
               "turbo": "Turbo",
-              "sleep": "Sleep",
+              "sleep": "Sleep speed",
               "super": "Super"
             }
           }
