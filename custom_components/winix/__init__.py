@@ -86,6 +86,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
             "No authentication data found. Please reconfigure the integration."
         )
 
+    # Sign in fresh at every start (bd.5): Winix answers a reused session with the device list as it was when that
+    # session signed in, so a purifier added to the account later never appears. Falls back to the stored session.
+    try:
+        fresh = await hass.async_add_executor_job(
+            Helpers.login, user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
+        )
+    except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
+        LOGGER.warning("Fresh Winix sign-in failed (%s); using the stored session", err)
+    else:
+        auth_response = fresh
+        hass.config_entries.async_update_entry(
+            entry, data={**user_input, WINIX_AUTH_RESPONSE: fresh}
+        )
+        user_input = entry.data
+
     # Grab the client once and pass it around
     client = aiohttp_client.async_get_clientsession(hass)
 

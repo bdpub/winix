@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 from voluptuous.validators import Number
+from winix import auth
 
 from custom_components.winix.const import WINIX_AUTH_RESPONSE, WINIX_DOMAIN
 from custom_components.winix.device_wrapper import WinixDeviceWrapper
@@ -15,6 +16,14 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
 TEST_DEVICE_ID = "847207352CE0_364yr8i989"
+
+# what a fresh sign-in at setup returns (bd.5: setup always signs in fresh)
+FRESH_AUTH = auth.WinixAuthResponse(
+    user_id="user_id",
+    access_token="fresh_access_token",
+    refresh_token="fresh_refresh_token",
+    id_token="fresh_id_token",
+)
 
 
 def config_entry(hass: HomeAssistant) -> MockConfigEntry:
@@ -117,6 +126,7 @@ async def _init_integration(
             "custom_components.winix.manager.Helpers.get_identity_id_sync",
             return_value="test_identity_id",
         ),
+        patch("custom_components.winix.Helpers.login", return_value=FRESH_AUTH),
     ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()

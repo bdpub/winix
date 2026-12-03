@@ -57,6 +57,13 @@ class WinixFlowHandler(config_entries.ConfigFlow, domain=WINIX_DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             username = user_input[CONF_USERNAME]
+            # One entry per Winix account (bd.5): older entries may lack the unique id, so compare usernames too.
+            # Two entries poll every purifier twice and keep signing each other out.
+            if any(
+                str(e.data.get(CONF_USERNAME, "")).lower() == username.lower()
+                for e in self._async_current_entries(include_ignore=False)
+            ):
+                return self.async_abort(reason="already_configured")
             errors_and_auth = await self._validate_input(
                 username, user_input[CONF_PASSWORD]
             )
