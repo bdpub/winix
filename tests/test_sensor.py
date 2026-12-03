@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
-from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.winix import model
 from custom_components.winix.const import WINIX_DOMAIN
@@ -152,7 +152,9 @@ async def test_all_model_sensors(
 
     sensors = entry.runtime_data.models.get_sensors("test_model_id")
     assert len(sensors) == len(model.ModelSensor)
-    assert len(hass.states.async_entity_ids("sensor")) == len(model.ModelSensor) + 2
+    # Plus filter life, max filter life and the purifier's own air quality (A05, in device_data).
+    assert len(hass.states.async_entity_ids("sensor")) == len(model.ModelSensor) + 3
+    assert hass.states.get("sensor.winix_devicealias_air_quality") is not None
 
     for sensor in sensors:
         entity_state = hass.states.get(f"sensor.winix_devicealias_{sensor.key}")

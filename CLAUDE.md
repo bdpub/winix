@@ -2,7 +2,11 @@
 
 The owner's fork of the Winix Home Assistant integration, branch `bd` (upstream stays on `main`). Versions are
 `<upstream>-bd.N`. Changes so far: presets (Auto before Sleep, PlasmaWave named only when on), an `airflow`
-attribute, Auto always sent. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
+attribute, Auto always sent; bd.5 ("step 0" of the owner's air-control executor design): `winix.set_state` (forced,
+not optimistic, returns `{ok, steps, error}`), a per-device command lock, 10 s per-request timeouts, no cache guards
+on fan actions (kept on the legacy `winix.plasmawave_*` services), no forced refreshes, debounced per-device
+availability. Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
+Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
 data. The C909 is cloud-only: Home Assistant polls Winix's cloud about every 5 min, and right after a command it can
 briefly report the old state.
 

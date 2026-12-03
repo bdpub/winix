@@ -4,11 +4,15 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.winix.const import (
     AIRFLOW_HIGH,
     AIRFLOW_LOW,
+    AIRFLOW_SLEEP,
     AIRFLOW_SUPER,
     ATTR_AIRFLOW,
     ORDERED_NAMED_FAN_SPEEDS,
@@ -83,8 +87,8 @@ async def test_service(hass: HomeAssistant) -> None:
 
         assert mock_plasmawave_on.call_count == 1  # Should be called once
 
-        # Devices on which service call is made have their state updated
-        assert mock_update_ha_state.call_count == 1
+        # No forced refresh (it would read the cloud's pre-command state)
+        assert mock_update_ha_state.call_count == 0
 
     # Test service call with no entity_id, call is made on all devices
     with (
@@ -100,8 +104,8 @@ async def test_service(hass: HomeAssistant) -> None:
         )
         assert mock_plasmawave_on.call_count == 2  # Called for each device
 
-        # Devices on which service call is made have their state updated
-        assert mock_update_ha_state.call_count == 2
+        # No forced refresh (it would read the cloud's pre-command state)
+        assert mock_update_ha_state.call_count == 0
 
 
 def test_construction(hass: HomeAssistant) -> None:
@@ -129,26 +133,29 @@ def test_construction(hass: HomeAssistant) -> None:
 
 
 def test_device_availability(hass: HomeAssistant) -> None:
-    """Test device availability."""
+    """Availability follows the wrapper's debounced is_available (connected and polls working)."""
     device_wrapper = Mock()
-    device_wrapper.is_connected = False
+    device_wrapper.is_available = False
     device_wrapper.get_state = Mock(return_value=None)
 
     device = WinixPurifier(device_wrapper, Mock())
     assert not device.available
 
     device_wrapper.get_state = Mock(return_value={})
-    device_wrapper.is_connected = True
+    device_wrapper.is_available = True
     assert device.available
 
 
 def test_device_attributes(hass: HomeAssistant) -> None:
-    """Test device attributes."""
+    """The airflow attribute is always present: None before the first poll, else the reported airflow."""
     device_wrapper = Mock()
     device_wrapper.get_state = Mock(return_value=None)
 
     device = WinixPurifier(device_wrapper, Mock())
-    assert device.extra_state_attributes is None
+    assert device.extra_state_attributes == {ATTR_AIRFLOW: None}
+
+    device_wrapper.get_state = Mock(return_value={ATTR_AIRFLOW: AIRFLOW_SLEEP})
+    assert device.extra_state_attributes == {ATTR_AIRFLOW: AIRFLOW_SLEEP}
 
 
 @pytest.mark.parametrize("value", [(True), (False)])
@@ -229,10 +236,9 @@ async def test_async_set_percentage_zero(
     """Test setting percentage speed."""
 
     device = build_purifier(hass, mock_device_wrapper)
-    device.async_turn_off = AsyncMock()
 
     await device.async_set_percentage(0)
-    assert device.async_turn_off.call_count == 1
+    assert mock_device_wrapper.async_turn_off.call_count == 1
     assert mock_device_wrapper.async_set_speed.call_count == 0
 
 
@@ -272,11 +278,12 @@ async def test_async_turn_off(hass: HomeAssistant, mock_device_wrapper) -> None:
     assert mock_device_wrapper.async_set_preset_mode.call_count == 0
     assert mock_device_wrapper.async_turn_off.call_count == 1
 
+    # No delayed refresh any more: it read the cloud's pre-command state.
     future = dt_util.utcnow() + timedelta(seconds=STATE_REFRESH_DELAY)
     async_fire_time_changed(hass, future)
     await hass.async_block_till_done()
 
-    assert device.coordinator.async_request_refresh.call_count == 1
+    assert device.coordinator.async_request_refresh.call_count == 0
 
 
 async def test_async_turn_on(hass: HomeAssistant, mock_device_wrapper) -> None:
@@ -290,11 +297,12 @@ async def test_async_turn_on(hass: HomeAssistant, mock_device_wrapper) -> None:
     assert mock_device_wrapper.async_set_preset_mode.call_count == 0
     assert mock_device_wrapper.async_turn_on.call_count == 1
 
+    # No delayed refresh any more: it read the cloud's pre-command state.
     future = dt_util.utcnow() + timedelta(seconds=STATE_REFRESH_DELAY)
     async_fire_time_changed(hass, future)
     await hass.async_block_till_done()
 
-    assert device.coordinator.async_request_refresh.call_count == 1
+    assert device.coordinator.async_request_refresh.call_count == 0
 
 
 async def test_async_turn_on_percentage(
@@ -303,12 +311,12 @@ async def test_async_turn_on_percentage(
     """Test turning on."""
 
     device = build_purifier(hass, mock_device_wrapper)
-    device.async_set_percentage = AsyncMock()
 
     await device.async_turn_on(25)
-    assert device.async_set_percentage.call_count == 1
+    mock_device_wrapper.async_set_speed.assert_called_once_with(AIRFLOW_LOW)
     assert mock_device_wrapper.async_set_preset_mode.call_count == 0
-    assert mock_device_wrapper.async_turn_on.call_count == 1
+    # Not followed by Auto any more (that undid the requested speed)
+    assert mock_device_wrapper.async_turn_on.call_count == 0
 
 
 async def test_async_turn_on_preset(hass: HomeAssistant, mock_device_wrapper) -> None:

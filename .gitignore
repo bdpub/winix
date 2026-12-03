@@ -32,8 +32,7 @@ share/*
 /.mypy_cache/*
 /.dmypy.json
 
-# These come from the image
-pyproject.toml
+# These come from the image (pyproject.toml is ours: pytest settings)
 .pre-commit-config.yaml
 pylint/
 config/

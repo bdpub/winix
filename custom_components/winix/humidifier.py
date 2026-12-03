@@ -112,13 +112,13 @@ class WinixDehumidifier(WinixEntity, HumidifierEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the dehumidifier on."""
-        await self.device_wrapper.async_turn_on()
+        await self._async_command(lambda: self.device_wrapper.async_turn_on())
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the dehumidifier off."""
-        await self.device_wrapper.async_turn_off()
+        await self._async_command(lambda: self.device_wrapper.async_turn_off())
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
@@ -130,10 +130,12 @@ class WinixDehumidifier(WinixEntity, HumidifierEntity):
         humidity = max(
             DEHUMIDIFIER_MIN_HUMIDITY, min(DEHUMIDIFIER_MAX_HUMIDITY, humidity)
         )
-        await self.device_wrapper.async_set_humidity(humidity)
+        await self._async_command(
+            lambda: self.device_wrapper.async_set_humidity(humidity)
+        )
         self.async_write_ha_state()
 
     async def async_set_mode(self, mode: str) -> None:
         """Set operating mode. Wrapper validates against driver-supported modes."""
-        await self.device_wrapper.async_set_mode(mode)
+        await self._async_command(lambda: self.device_wrapper.async_set_mode(mode))
         self.async_write_ha_state()

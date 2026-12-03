@@ -89,5 +89,7 @@ class WinixNumberEntity(WinixEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the value."""
-        await self.entity_description.set_value_fn(self.device_wrapper, value)
+        await self._async_command(
+            lambda: self.entity_description.set_value_fn(self.device_wrapper, value)
+        )
         self.async_write_ha_state()

@@ -15,5 +15,33 @@
       "invalid_user": "[%key:common::config_flow::error::invalid_user%]",
       "unknown": "[%key:common::config_flow::error::unknown%]"
     }
+  },
+  "services": {
+    "set_state": {
+      "name": "Set state",
+      "description": "Send a whole state to Winix purifiers: forced (every given field is sent, even if Home Assistant already shows it) and not optimistic (the entity changes only when the Winix cloud reports it, at the next poll). Fails on an unavailable purifier instead of skipping it. Returns, per entity, ok, steps (cloud requests that succeeded) and error.",
+      "fields": {
+        "entity_id": {
+          "name": "Purifiers",
+          "description": "Winix purifier fan entities (required)."
+        },
+        "on": {
+          "name": "On",
+          "description": "Turn on (true) or off (false). A mode or airflow turns it on. With false, give no other fields."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "auto, manual or sleep."
+        },
+        "airflow": {
+          "name": "Airflow",
+          "description": "low, medium, high, turbo or sleep. Without a mode, sets Manual. Not with mode auto."
+        },
+        "plasmawave": {
+          "name": "PlasmaWave",
+          "description": "PlasmaWave on (true) or off (false); always sent."
+        }
+      }
+    }
   }
 }

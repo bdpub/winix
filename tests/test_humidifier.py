@@ -3,7 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.winix.const import (
     ATTR_CURRENT_HUMIDITY,
@@ -50,6 +50,7 @@ def _mock_dehumidifier_wrapper(connected: bool = True) -> Mock:
     wrapper.device_stub.model = "modelX"
     wrapper.device_stub.sw_version = "1.0"
     wrapper.is_connected = connected
+    wrapper.is_available = connected
     wrapper.is_dehumidifier = True
     wrapper.is_on = False
     wrapper.async_turn_on = AsyncMock()

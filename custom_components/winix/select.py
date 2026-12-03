@@ -119,12 +119,18 @@ class WinixSelectEntity(WinixEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Set the entity value."""
-        await self.entity_description.select_option_fn(self.device_wrapper, option)
+        await self._async_command(
+            lambda: self.entity_description.select_option_fn(
+                self.device_wrapper, option
+            )
+        )
         self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
         if self.entity_description.available_fn is not None:
-            return self.entity_description.available_fn(self.device_wrapper)
+            return super().available and self.entity_description.available_fn(
+                self.device_wrapper
+            )
         return super().available

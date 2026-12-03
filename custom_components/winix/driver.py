@@ -55,10 +55,20 @@ from .const import (
 # Modified from https://github.com/hfern/winix to support async operations
 
 RETRY_DELAY = 1  # seconds
+REQUEST_TIMEOUT = 10  # seconds, per HTTP request
 
 
 class WinixTransientError(HomeAssistantError):
     """Raised for transient network errors that may resolve on retry."""
+
+
+class WinixCommandError(HomeAssistantError):
+    """A command request failed; code says how (timeout, connection, http_<status>)."""
+
+    def __init__(self, message: str, code: str) -> None:
+        """Initialize with a message and a short machine-readable code."""
+        super().__init__(message)
+        self.code = code
 
 
 @unique
@@ -95,42 +105,52 @@ class WinixDriver:
     async def _rpc_attr(self, attr: str, value: str) -> None:
         """Make a raw API call with the given attribute code and value.
 
-        Attempt a retry after a delay if the first attempt fails with a 500 or 503 error.
+        Retries once after a delay if the first attempt fails with a 500 or 503 error, and raises
+        WinixCommandError if the second one does too. Every request has its own timeout
+        (REQUEST_TIMEOUT); a timeout means the outcome is unknown (the command may have reached the
+        device), so it is not retried.
         """
 
         LOGGER.debug("_rpc_attr attribute=%s, value=%s", attr, value)
+        url = self.CTRL_URL.format(
+            deviceid=self.device_id,
+            identityid=self._identity_id,
+            attribute=attr,
+            value=value,
+        )
 
-        for _ in range(2):
+        for attempt in range(2):
             try:
-                response = await self._client.get(
-                    self.CTRL_URL.format(
-                        deviceid=self.device_id,
-                        identityid=self._identity_id,
-                        attribute=attr,
-                        value=value,
-                    )
-                )
-                response.raise_for_status()
-                raw_resp = await response.text()
+                async with asyncio.timeout(REQUEST_TIMEOUT):
+                    response = await self._client.get(url)
+                    response.raise_for_status()
+                    raw_resp = await response.text()
                 LOGGER.debug("_rpc_attr response=%s", raw_resp)
             except aiohttp.ClientResponseError as err:
                 # These responses are transient and may resolve on retry
                 if err.status in [500, 503]:
-                    await asyncio.sleep(RETRY_DELAY)
-                    continue
+                    if attempt == 0:
+                        await asyncio.sleep(RETRY_DELAY)
+                        continue
+                    raise WinixCommandError(
+                        f"Winix returned HTTP {err.status} twice",
+                        f"http_{err.status}",
+                    ) from err
 
-                raise HomeAssistantError(
-                    f"Failed to download data: HTTP {err.status}"
+                raise WinixCommandError(
+                    f"Failed to download data: HTTP {err.status}", f"http_{err.status}"
                 ) from err
 
             except aiohttp.ClientError as err:
-                raise HomeAssistantError(
-                    f"Error communicating with Winix: {err}"
+                raise WinixCommandError(
+                    f"Error communicating with Winix: {err}", "connection"
                 ) from err
             except TimeoutError as err:
-                raise HomeAssistantError("Timeout communicating with Winix") from err
+                raise WinixCommandError(
+                    "Timeout communicating with Winix", "timeout"
+                ) from err
             else:
-                break
+                return
 
     async def control(self, category: str, state_key: str) -> None:
         """Control the device using semantic category/state names."""
@@ -157,11 +177,12 @@ class WinixDriver:
 
         # First get the device connection status, and if connected, then get the device state data. If not connected, return empty dicts.
         try:
-            response = await self._client.get(
-                self.CONNECTION_STATE_URL.format(deviceid=self.device_id)
-            )
-            response.raise_for_status()
-            json = await response.json()
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                response = await self._client.get(
+                    self.CONNECTION_STATE_URL.format(deviceid=self.device_id)
+                )
+                response.raise_for_status()
+                json = await response.json()
         except aiohttp.ClientResponseError as err:
             raise WinixTransientError(
                 f"Failed to download connection status data: HTTP {err.status}"
@@ -184,11 +205,12 @@ class WinixDriver:
             return {}, {}, False
 
         try:
-            response = await self._client.get(
-                self.STATE_URL.format(deviceid=self.device_id)
-            )
-            response.raise_for_status()
-            json = await response.json()
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                response = await self._client.get(
+                    self.STATE_URL.format(deviceid=self.device_id)
+                )
+                response.raise_for_status()
+                json = await response.json()
         except aiohttp.ClientResponseError as err:
             raise WinixTransientError(
                 f"Failed to download data: HTTP {err.status}"
@@ -418,11 +440,12 @@ class AirPurifierDriver(WinixDriver):
         This raises HomeAssistantError on communication errors
         """
         try:
-            response = await self._client.get(
-                self.PARAM_URL.format(deviceid=self.device_id)
-            )
-            response.raise_for_status()
-            json = await response.json()
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                response = await self._client.get(
+                    self.PARAM_URL.format(deviceid=self.device_id)
+                )
+                response.raise_for_status()
+                json = await response.json()
         except aiohttp.ClientResponseError as err:
             raise HomeAssistantError(
                 f"Failed to download data: HTTP {err.status}"

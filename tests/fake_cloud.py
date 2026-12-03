@@ -1,0 +1,193 @@
+"""A fake Winix cloud at the HTTP boundary: stands in for the aiohttp session the driver uses.
+
+It keeps each device's attributes, applies control requests to them, answers the connection and
+state requests from them, and records every request in arrival order. Rules make chosen requests
+fail (HTTP status), hang (for timeouts) or wait for a gate (to hold a request in flight).
+"""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import re
+from typing import Any
+from unittest.mock import Mock, patch
+
+import aiohttp
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.winix.stub import MyWinixDeviceStub
+from homeassistant.core import HomeAssistant
+
+from .common import config_entry  # noqa: TID251
+
+_CTRL = re.compile(r"/common/control/devices/([^/]+)/[^/]+/(\w+):(\w+)$")
+_CONN = re.compile(r"/common/event/connsttus/devices/([^/]+)$")
+_STATE = re.compile(r"/common/event/sttus/devices/([^/]+)$")
+
+
+@dataclass(frozen=True)
+class Request:
+    """One request as the cloud received it."""
+
+    kind: str  # ctrl, conn or state
+    device: str
+    attr: str | None = None
+    value: str | None = None
+
+
+@dataclass
+class Rule:
+    """Make matching requests fail, hang or wait (for the next `count` matches)."""
+
+    match: Callable[[Request], bool]
+    status: int | None = None  # answer with this HTTP status (command not applied)
+    hang: bool = False  # never answer (the driver's timeout fires)
+    gate: asyncio.Event | None = None  # wait for this event, then answer normally
+    count: int = 1
+
+
+class FakeResponse:
+    """Just enough of aiohttp.ClientResponse for the driver."""
+
+    def __init__(self, status: int, payload: Any = None) -> None:
+        """Initialize."""
+        self.status = status
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        """Raise like aiohttp for 4xx/5xx."""
+        if self.status >= 400:
+            raise aiohttp.ClientResponseError(
+                request_info=Mock(), history=(), status=self.status, message="fake"
+            )
+
+    async def json(self) -> Any:
+        """Return the JSON body."""
+        return self._payload
+
+    async def text(self) -> str:
+        """Return the text body."""
+        return '{"statusCode": 200}'
+
+
+@dataclass
+class FakeWinixCloud:
+    """The fake cloud."""
+
+    attributes: dict[str, dict[str, str]] = field(default_factory=dict)
+    connected: dict[str, bool] = field(default_factory=dict)
+    requests: list[Request] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)
+
+    def add_device(self, device_id: str, **attributes: str) -> None:
+        """Add a device with its reported attributes (A02 power, A03 mode, ...)."""
+        self.attributes[device_id] = dict(attributes)
+        self.connected[device_id] = True
+
+    def controls(self, device: str | None = None) -> list[tuple[str, str, str]]:
+        """Return the control requests received so far: (device, attr, value)."""
+        return [
+            (r.device, r.attr, r.value)
+            for r in self.requests
+            if r.kind == "ctrl" and device in (None, r.device)
+        ]
+
+    def polls(self) -> int:
+        """Return how many state/connection requests were received."""
+        return sum(1 for r in self.requests if r.kind != "ctrl")
+
+    async def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        """Answer a GET like the Winix cloud."""
+        if m := _CTRL.search(url):
+            request = Request("ctrl", m.group(1), m.group(2), m.group(3))
+        elif m := _CONN.search(url):
+            request = Request("conn", m.group(1))
+        elif m := _STATE.search(url):
+            request = Request("state", m.group(1))
+        else:
+            raise AssertionError(f"unexpected URL {url}")
+        self.requests.append(request)
+
+        for rule in self.rules:
+            if rule.count > 0 and rule.match(request):
+                rule.count -= 1
+                if rule.gate is not None:
+                    await rule.gate.wait()
+                if rule.hang:
+                    await asyncio.Event().wait()
+                if rule.status is not None:
+                    return FakeResponse(rule.status)
+                break
+
+        if request.kind == "ctrl":
+            self.attributes[request.device][request.attr] = request.value
+            return FakeResponse(200)
+        if request.kind == "conn":
+            connected = self.connected.get(request.device, False)
+            return FakeResponse(
+                200,
+                {
+                    "statusCode": 200,
+                    "headers": {"resultCode": "S100", "resultMessage": ""},
+                    "body": {"connYn": "Y" if connected else "N"},
+                },
+            )
+        return FakeResponse(
+            200,
+            {
+                "statusCode": 200,
+                "headers": {"resultCode": "S100", "resultMessage": ""},
+                "body": {
+                    "data": [{"attributes": dict(self.attributes[request.device])}]
+                },
+            },
+        )
+
+
+def purifier_stub(device_id: str, alias: str, mac: str) -> MyWinixDeviceStub:
+    """Return a purifier device stub."""
+    return MyWinixDeviceStub(
+        id=device_id,
+        mac=mac,
+        alias=alias,
+        location_code="loc",
+        filter_replace_date="date",
+        model="C545",
+        model_id="C545",
+        sw_version="1.0",
+        product_group="Air01",
+    )
+
+
+async def setup_with_cloud(
+    hass: HomeAssistant, cloud: FakeWinixCloud, stubs: list[MyWinixDeviceStub]
+) -> MockConfigEntry:
+    """Set up the integration with the fake cloud as its HTTP session."""
+    entry = config_entry(hass)
+    with (
+        patch(
+            "custom_components.winix.aiohttp_client.async_get_clientsession",
+            return_value=cloud,
+        ),
+        patch(
+            "custom_components.winix.Helpers.get_device_stubs",
+            return_value=stubs,
+        ),
+        patch("winix.WinixAccount.get_uuid"),
+        patch(
+            "custom_components.winix.manager.Helpers.get_identity_id_sync",
+            return_value="identity",
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+async def wait_until(condition: Callable[[], bool], rounds: int = 500) -> None:
+    """Let the event loop run until condition() holds."""
+    for _ in range(rounds):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition not reached")

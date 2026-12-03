@@ -50,8 +50,34 @@ The table lists the sensors in each model's profile. A sensor is only created wh
 
 - The fan entity supports speed and preset modes.
 - The `Child Lock` switch toggles the device's child lock, exposed only on devices that report support for the feature.
-- The integration registers four custom services: `winix.plasmawave_off`, `winix.plasmawave_on`, `winix.plasmawave_toggle`, and `winix.remove_stale_entities`. Standard Home Assistant fan controls are also available.
+- The integration registers five custom services: `winix.set_state` (below), `winix.plasmawave_off`, `winix.plasmawave_on`, `winix.plasmawave_toggle`, and `winix.remove_stale_entities`. Standard Home Assistant fan controls are also available.
+  - `winix.plasmawave_*` skip a purifier whose PlasmaWave already shows that state, so automations can call them on every run without sending commands. They don't refresh the state afterwards (the cloud would still report the old state); the next poll confirms.
   - `winix.remove_stale_entities` removes unavailable Winix entities and their associated devices from Home Assistant's registries.
+- Fan actions (`fan.turn_on`, `fan.turn_off`, `fan.set_percentage`, `fan.set_preset_mode`) are always sent, even if Home Assistant already shows that state (it can be stale). They show the requested state right away (in Auto the speed shows as unknown until the cloud reports it); the next poll confirms.
+- Commands to one purifier run one at a time (a second command waits for the first to finish); different purifiers don't wait for each other. Each request to the Winix cloud times out after 10 s.
+- A purifier shows as unavailable when the cloud reports it offline, or after 3 failed polls in a row (one failed poll doesn't flip it). One purifier's failed poll doesn't stop the others updating.
+
+#### `winix.set_state`
+
+Sends a whole state to one or more purifiers, for automations that need to know what was sent:
+
+```yaml
+action: winix.set_state
+data:
+  entity_id: fan.winix_living_room
+  mode: manual        # auto | manual | sleep
+  airflow: medium     # low | medium | high | turbo | sleep
+  plasmawave: false   # true | false
+  # on: true          # true | false
+response_variable: result
+```
+
+- `entity_id` is required (one or more Winix purifier fans). All other fields are optional; only the fields given are sent, in this order: power, mode, airflow, PlasmaWave. A `mode` or `airflow` turns the purifier on first; an `airflow` without a `mode` sets Manual. `on: false` turns it off (give no other fields with it); `mode: auto` takes no `airflow`.
+- **Forced:** every given field is sent, even if Home Assistant already shows that state.
+- **Not optimistic:** the entity doesn't change when the command is sent, only when the cloud reports the new state (next poll, every 30 s; the cloud can take a few minutes to report a change). Nothing is refreshed after the call.
+- An unknown or unavailable purifier is an error (a standard fan action would skip an unavailable one silently); nothing is sent then.
+- **Response**, per entity: `ok` (all requests succeeded), `steps` (how many cloud requests succeeded) and `error` (`null`, `timeout`, `connection`, `http_<status>` or `unknown`). For example `{"fan.winix_living_room": {"ok": false, "steps": 2, "error": "http_503"}}`: power and mode were sent, the airflow request failed twice, and PlasmaWave wasn't sent. After a `timeout` the outcome of that request is unknown (it may still have reached the purifier). Called without `response_variable`, a failure raises an error instead.
+- A command sequence, once started, runs to its end even if the calling automation or script is stopped.
 - If the device supports brightness adjustment, a selection entity is available. The brightness level can only be adjusted while the purifier is running.
 
 

@@ -162,8 +162,8 @@ async def test_async_ensure_on() -> None:
         assert wrapper.is_on
         assert turn_on.call_count == 1
 
-        await wrapper.async_ensure_on()  # Test turning it on again
-        assert turn_on.call_count == 1  # Should not do anything
+        await wrapper.async_ensure_on()  # Again: sent again (no cached-state guard)
+        assert turn_on.call_count == 2
 
 
 async def test_async_turn_off() -> None:
@@ -180,18 +180,14 @@ async def test_async_turn_off() -> None:
         assert turn_on.call_count == 1
         assert turn_off.call_count == 0
 
-        await wrapper.async_ensure_on()  # Test turning it on again
-        assert turn_on.call_count == 1  # Should not do anything
-        assert turn_off.call_count == 0
-
         await wrapper.async_turn_off()  # Turn it off
+        assert not wrapper.is_on
         assert turn_on.call_count == 1
         assert turn_off.call_count == 1
 
-        await wrapper.async_turn_off()  # Test turning it off agian
-
+        await wrapper.async_turn_off()  # Again: sent again (no cached-state guard)
         assert turn_on.call_count == 1
-        assert turn_off.call_count == 1  # Should not do anything
+        assert turn_off.call_count == 2
 
 
 async def test_async_turn_on() -> None:
@@ -221,10 +217,13 @@ async def test_async_set_mode_auto() -> None:
         assert not wrapper.is_manual
         assert not wrapper.is_plasma_on  # unchanged
         assert not wrapper.is_sleep
-        assert wrapper.get_state().get(ATTR_AIRFLOW) == AIRFLOW_LOW
+        # Auto picks its own airflow: unknown until the cloud reports it (not an invented "low")
+        assert wrapper.get_state().get(ATTR_AIRFLOW) is None
 
-        await wrapper.async_set_mode(MODE_AUTO)  # Calling again should not do anything
-        assert auto.call_count == 1
+        await wrapper.async_set_mode(
+            MODE_AUTO
+        )  # Again: sent again (no cached-state guard)
+        assert auto.call_count == 2
 
 
 async def test_async_set_mode_auto_from_sleep_airflow() -> None:
@@ -288,12 +287,13 @@ async def test_async_set_mode_manual() -> None:
         assert not wrapper.is_plasma_on  # unchanged
         assert not wrapper.is_sleep
         assert wrapper.get_state().get(ATTR_MODE) == MODE_MANUAL
-        assert wrapper.get_state().get(ATTR_AIRFLOW) == AIRFLOW_LOW
+        # Leaving Auto/Sleep: the airflow is unknown until reported (not an invented "low")
+        assert wrapper.get_state().get(ATTR_AIRFLOW) is None
 
-        await wrapper.async_set_mode(
-            MODE_MANUAL
-        )  # Calling again should not do anything
-        assert manual.call_count == 1
+        wrapper.get_state()[ATTR_AIRFLOW] = AIRFLOW_HIGH
+        await wrapper.async_set_mode(MODE_MANUAL)  # Again: sent again, airflow kept
+        assert manual.call_count == 2
+        assert wrapper.get_state().get(ATTR_AIRFLOW) == AIRFLOW_HIGH
 
 
 async def test_async_set_mode_unsupported() -> None:
@@ -330,8 +330,8 @@ async def test_async_sleep() -> None:
         assert wrapper.get_state().get(ATTR_MODE) == MODE_MANUAL
         assert wrapper.get_state().get(ATTR_AIRFLOW) == AIRFLOW_SLEEP
 
-        await wrapper.async_sleep()  # Calling again should not do anything
-        assert sleep.call_count == 1
+        await wrapper.async_sleep()  # Again: sent again (no cached-state guard)
+        assert sleep.call_count == 2
 
 
 async def test_async_set_speed() -> None:

@@ -1,5 +1,6 @@
 """Tests for Winixdevice component."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -101,6 +102,7 @@ def mock_device_wrapper() -> WinixDeviceWrapper:
     device_wrapper.device_stub.mac = "f190d35456d0"
     device_wrapper.device_stub.alias = "Purifier1"
     device_wrapper.fan_speeds = ORDERED_NAMED_FAN_SPEEDS
+    device_wrapper.command_lock = asyncio.Lock()
 
     device_wrapper.async_plasmawave_off = AsyncMock()
     device_wrapper.async_plasmawave_on = AsyncMock()

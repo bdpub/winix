@@ -10,6 +10,7 @@ from custom_components.winix.driver import (
     AirConditionerDriver,
     AirPurifierDriver,
     DehumidifierDriver,
+    WinixCommandError,
 )
 from homeassistant.exceptions import HomeAssistantError
 
@@ -98,6 +99,33 @@ async def test_control_retries_on_server_error(mock_airpurifier_driver, status) 
 
     assert mock_airpurifier_driver._client.get.call_count == 2  # noqa: SLF001
     sleep.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [500, 503])
+async def test_control_raises_after_second_server_error(
+    mock_airpurifier_driver, status
+) -> None:
+    """A second 500/503 raises (it used to fall through as success), with a code."""
+
+    def failing_response() -> Mock:
+        response = Mock()
+        response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+            request_info=Mock(), history=(), status=status, message="Server error"
+        )
+        return response
+
+    mock_airpurifier_driver._client.get = AsyncMock(  # noqa: SLF001
+        side_effect=[failing_response(), failing_response()]
+    )
+
+    with (
+        patch("custom_components.winix.driver.asyncio.sleep", AsyncMock()),
+        pytest.raises(WinixCommandError, match=f"HTTP {status} twice") as err,
+    ):
+        await mock_airpurifier_driver.control(ATTR_POWER, OFF_VALUE)
+
+    assert err.value.code == f"http_{status}"
+    assert mock_airpurifier_driver._client.get.call_count == 2  # noqa: SLF001
 
 
 async def test_control_raises_on_non_retryable_http_error(

@@ -31,6 +31,7 @@ from .const import (
     FAN_SERVICES,
     LOGGER,
     SERVICE_REMOVE_STALE_ENTITIES,
+    SERVICE_SET_STATE,
     WINIX_AUTH_RESPONSE,
     WINIX_DOMAIN,
     WINIX_NAME,
@@ -300,6 +301,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not other_loaded_entries:
         # If this is the last loaded instance, then unregister services
         hass.services.async_remove(WINIX_DOMAIN, SERVICE_REMOVE_STALE_ENTITIES)
+        hass.services.async_remove(WINIX_DOMAIN, SERVICE_SET_STATE)
 
         for service_name in FAN_SERVICES:
             hass.services.async_remove(WINIX_DOMAIN, service_name)

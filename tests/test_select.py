@@ -3,7 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.winix.const import WINIX_DOMAIN
 from custom_components.winix.select import (
@@ -28,6 +28,7 @@ def _mock_dehumidifier_wrapper(connected: bool = True) -> MagicMock:
     wrapper.device_stub.model = "modelX"
     wrapper.device_stub.sw_version = "1.0"
     wrapper.is_connected = connected
+    wrapper.is_available = connected
     wrapper.is_dehumidifier = True
     wrapper.features.supports_brightness_level = False
     wrapper.async_set_speed = AsyncMock(return_value=True)
@@ -41,6 +42,7 @@ def _mock_purifier_wrapper(connected: bool = True) -> MagicMock:
     wrapper.device_stub.model = "modelY"
     wrapper.device_stub.sw_version = "1.0"
     wrapper.is_connected = connected
+    wrapper.is_available = connected
     wrapper.is_dehumidifier = False
     wrapper.features.supports_brightness_level = True
     wrapper.async_set_brightness_level = AsyncMock(return_value=True)

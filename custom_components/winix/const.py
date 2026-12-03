@@ -49,6 +49,8 @@ SERVICE_PLASMAWAVE_ON: Final = "plasmawave_on"
 SERVICE_PLASMAWAVE_OFF: Final = "plasmawave_off"
 SERVICE_PLASMAWAVE_TOGGLE: Final = "plasmawave_toggle"
 SERVICE_REMOVE_STALE_ENTITIES: Final = "remove_stale_entities"
+# A plain domain service (not in FAN_SERVICES): forced, not optimistic, returns a response.
+SERVICE_SET_STATE: Final = "set_state"
 FAN_SERVICES: Final = [
     SERVICE_PLASMAWAVE_ON,
     SERVICE_PLASMAWAVE_OFF,

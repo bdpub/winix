@@ -129,7 +129,7 @@ class WinixAirConditioner(WinixEntity, ClimateEntity):
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new HVAC mode."""
         if hvac_mode == HVACMode.OFF:
-            await self.device_wrapper.async_ac_turn_off()
+            await self._async_command(lambda: self.device_wrapper.async_ac_turn_off())
             self._async_write_state_and_schedule_refresh()
             return
 
@@ -138,19 +138,22 @@ class WinixAirConditioner(WinixEntity, ClimateEntity):
             LOGGER.error("Unsupported hvac_mode=%s", hvac_mode)
             return
 
-        if not self.device_wrapper.ac_power_on:
-            await self.device_wrapper.async_ac_turn_on()
-        await self.device_wrapper.async_ac_set_mode(ac_mode)
+        async def _set_mode() -> None:
+            if not self.device_wrapper.ac_power_on:
+                await self.device_wrapper.async_ac_turn_on()
+            await self.device_wrapper.async_ac_set_mode(ac_mode)
+
+        await self._async_command(_set_mode)
         self._async_write_state_and_schedule_refresh()
 
     async def async_turn_on(self) -> None:
         """Turn the air conditioner on."""
-        await self.device_wrapper.async_ac_turn_on()
+        await self._async_command(lambda: self.device_wrapper.async_ac_turn_on())
         self._async_write_state_and_schedule_refresh()
 
     async def async_turn_off(self) -> None:
         """Turn the air conditioner off."""
-        await self.device_wrapper.async_ac_turn_off()
+        await self._async_command(lambda: self.device_wrapper.async_ac_turn_off())
         self._async_write_state_and_schedule_refresh()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -158,13 +161,19 @@ class WinixAirConditioner(WinixEntity, ClimateEntity):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None:
             return
-        await self.device_wrapper.async_ac_set_target_temperature(int(temperature))
+        await self._async_command(
+            lambda: self.device_wrapper.async_ac_set_target_temperature(
+                int(temperature)
+            )
+        )
         self._async_write_state_and_schedule_refresh()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set new fan mode."""
         if fan_mode == FAN_MODE_TURBO:
-            await self.device_wrapper.async_ac_set_turbo(True)
+            await self._async_command(
+                lambda: self.device_wrapper.async_ac_set_turbo(True)
+            )
             self._async_write_state_and_schedule_refresh()
             return
 
@@ -172,10 +181,14 @@ class WinixAirConditioner(WinixEntity, ClimateEntity):
             LOGGER.error("Unsupported fan_mode=%s", fan_mode)
             return
 
-        await self.device_wrapper.async_ac_set_fan_speed(int(fan_mode))
+        await self._async_command(
+            lambda: self.device_wrapper.async_ac_set_fan_speed(int(fan_mode))
+        )
         self._async_write_state_and_schedule_refresh()
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         """Set new swing mode."""
-        await self.device_wrapper.async_ac_set_swing(swing_mode == SWING_ON)
+        await self._async_command(
+            lambda: self.device_wrapper.async_ac_set_swing(swing_mode == SWING_ON)
+        )
         self._async_write_state_and_schedule_refresh()

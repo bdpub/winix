@@ -1,10 +1,15 @@
 """Winix device wrapper."""
 
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+import logging
+from typing import Any
+
 import aiohttp
 
 from .const import (
     AC_POWER_DRYING,
-    AIRFLOW_LOW,
     AIRFLOW_SLEEP,
     ATTR_AC_CURRENT_TEMPERATURE,
     ATTR_AC_FAN_SPEED,
@@ -41,9 +46,71 @@ from .const import (
     Features,
     NumericPresetModes,
 )
-from .driver import AirConditionerDriver, AirPurifierDriver, DehumidifierDriver
+from .driver import (
+    AirConditionerDriver,
+    AirPurifierDriver,
+    DehumidifierDriver,
+    WinixCommandError,
+)
 from .model import ModelsInfo
 from .stub import MyWinixDeviceStub
+
+_LOGGER = logging.getLogger(__name__)
+
+# A device shows as unavailable only after this many polls in a row have failed, so one failed
+# poll doesn't flip it (and add offline/online rows downstream).
+UNAVAILABLE_AFTER_FAILED_POLLS = 3
+
+SET_STATE_MODES = ("auto", "manual", "sleep")
+SET_STATE_AIRFLOWS = ("low", "medium", "high", "turbo", "sleep")
+
+
+@dataclass(frozen=True)
+class SetStateResult:
+    """Outcome of one set_state command sequence on one device."""
+
+    planned: int  # cloud requests the sequence needed
+    steps: int  # cloud requests that succeeded
+    error: str | None = None  # None, timeout, connection, http_<status>, unknown
+    message: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Return True if every request succeeded."""
+        return self.error is None and self.steps == self.planned
+
+    def as_response(self) -> dict[str, Any]:
+        """Return the service response for this device."""
+        return {"ok": self.ok, "steps": self.steps, "error": self.error}
+
+
+async def async_run_exclusive[T](
+    lock: asyncio.Lock, func: Callable[[], Awaitable[T]]
+) -> T:
+    """Run one command sequence on a device while holding the device's lock.
+
+    Only one sequence runs per device at a time (no interleaving of a person's action with an
+    automation's). Once started, the sequence runs to its end even if the caller is cancelled
+    (a half-applied command is worse than a late one); the cancellation is passed on afterwards.
+    Each request has its own timeout in the driver, so this always ends.
+    """
+    async with lock:
+        task = asyncio.get_running_loop().create_task(func())
+        caller_cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done():
+                    caller_cancelled = True
+            except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+                pass  # re-raised by task.result() below
+        if caller_cancelled:
+            _LOGGER.debug("Command sequence finished after its caller was cancelled")
+            if not task.cancelled():
+                task.exception()  # retrieved: nobody is waiting for it any more
+            raise asyncio.CancelledError
+        return task.result()
 
 
 def _select_driver(
@@ -110,6 +177,10 @@ class WinixDeviceWrapper:
         self._alias = device_stub.alias
         self._features = Features()
 
+        # Held around every command sequence on this device (never around a poll).
+        self.command_lock = asyncio.Lock()
+        self._failed_polls = 0
+
     async def async_initialize(self, token: str, uuid: str, models: ModelsInfo) -> None:
         """Fetch product-type-specific initialization data."""
         if self.is_air_purifier:
@@ -129,8 +200,18 @@ class WinixDeviceWrapper:
         self._features.supports_uv_sanitize = self.is_uv_sanitize_on is not None
 
     async def update(self) -> None:
-        """Update the device data."""
-        self._state, self._raw_state, self._connected = await self._driver.get_states()
+        """Update the device data.
+
+        On failure the last state is kept and the failure counted; the device turns unavailable
+        only after UNAVAILABLE_AFTER_FAILED_POLLS failures in a row (see is_available).
+        """
+        try:
+            state, raw_state, connected = await self._driver.get_states()
+        except Exception:
+            self._failed_polls += 1
+            raise
+        self._failed_polls = 0
+        self._state, self._raw_state, self._connected = state, raw_state, connected
 
         self._update_common_flags()
         if self.is_air_purifier:
@@ -204,8 +285,18 @@ class WinixDeviceWrapper:
 
     @property
     def is_connected(self) -> bool:
-        """Return True if the device is connected."""
+        """Return True if the cloud last reported the device as connected."""
         return self._connected
+
+    @property
+    def failed_polls(self) -> int:
+        """Return the number of polls in a row that failed."""
+        return self._failed_polls
+
+    @property
+    def is_available(self) -> bool:
+        """Return True if connected and the polls are working (debounced: see UNAVAILABLE_AFTER_FAILED_POLLS)."""
+        return self._connected and self._failed_polls < UNAVAILABLE_AFTER_FAILED_POLLS
 
     @property
     def features(self) -> Features:
@@ -345,13 +436,12 @@ class WinixDeviceWrapper:
         return self._sleep
 
     async def async_ensure_on(self) -> None:
-        """Ensure the device is powered on."""
-        if not self._on:
-            self._on = True
-            self._state[ATTR_POWER] = ON_VALUE
+        """Power the device on. Always sent (no cached-state guard): the cache can be stale."""
+        self._on = True
+        self._state[ATTR_POWER] = ON_VALUE
 
-            self._logger.debug("%s => turned on", self._alias)
-            await self._driver.turn_on()
+        self._logger.debug("%s => turned on", self._alias)
+        await self._driver.turn_on()
 
     async def async_turn_on(self) -> None:
         """Turn on the device. Air purifiers enter Auto mode; other devices simply power on."""
@@ -360,20 +450,21 @@ class WinixDeviceWrapper:
             await self.async_set_mode(MODE_AUTO)
 
     async def async_turn_off(self) -> None:
-        """Turn off the device."""
-        if self._on:
-            self._on = False
-            # Dehumidifiers may transition to AUTO_DRY_VALUE instead;
-            # next refresh reconciles.
-            self._state[ATTR_POWER] = OFF_VALUE
+        """Turn off the device. Always sent (no cached-state guard)."""
+        self._on = False
+        # Dehumidifiers may transition to AUTO_DRY_VALUE instead;
+        # next refresh reconciles.
+        self._state[ATTR_POWER] = OFF_VALUE
 
-            self._logger.debug("%s => turned off", self._alias)
-            await self._driver.turn_off()
+        self._logger.debug("%s => turned off", self._alias)
+        await self._driver.turn_off()
 
     async def async_set_mode(self, mode: str) -> None:
         """Set the operating mode. Accepts device-specific mode constants.
 
-        Plasma state is left unchanged. The Winix server seems to sometimes
+        Purifiers: always sent (no cached-state guard). The optimistic state is only what was
+        requested: in Auto the unit picks its own airflow, so the airflow is unknown until the
+        cloud reports it. Plasma state is left unchanged. The Winix server seems to sometimes
         turns it on for Auto mode.
         """
 
@@ -383,29 +474,24 @@ class WinixDeviceWrapper:
 
         if self.is_air_purifier:
             if mode == MODE_AUTO:
-                # Auto at sleep airflow (dark room, or after Sleep was selected) still needs the command
-                if self._auto and not self._sleep:
-                    return
                 self._auto = True
                 self._manual = False
                 self._sleep = False
                 self._state[ATTR_MODE] = MODE_AUTO
-                self._state[ATTR_AIRFLOW] = (
-                    AIRFLOW_LOW  # Something other than AIRFLOW_SLEEP
-                )
+                self._state.pop(
+                    ATTR_AIRFLOW, None
+                )  # chosen by the unit: unknown until reported
 
                 self._logger.debug("%s => set mode=auto", self._alias)
                 await self._driver.auto()
             elif mode == MODE_MANUAL:
-                if self._manual:
-                    return
+                if not self._manual or self._sleep:
+                    # Leaving Auto or Sleep: the airflow the unit lands on is unknown until reported.
+                    self._state.pop(ATTR_AIRFLOW, None)
                 self._manual = True
                 self._auto = False
                 self._sleep = False
                 self._state[ATTR_MODE] = MODE_MANUAL
-                self._state[ATTR_AIRFLOW] = (
-                    AIRFLOW_LOW  # Something other than AIRFLOW_SLEEP
-                )
 
                 self._logger.debug("%s => set mode=manual", self._alias)
                 await self._driver.manual()
@@ -416,7 +502,11 @@ class WinixDeviceWrapper:
             self._state[ATTR_MODE] = mode
 
     async def async_plasmawave_on(self, force: bool = False) -> None:
-        """Turn on plasma wave."""
+        """Turn on plasma wave.
+
+        Without force, skipped if the cached state is already on: kept for the legacy
+        winix.plasmawave_* services, which automations call on every run. Fan actions force it.
+        """
 
         if force or not self._plasma_on:
             self._plasma_on = True
@@ -426,7 +516,7 @@ class WinixDeviceWrapper:
             await self._driver.plasmawave_on()
 
     async def async_plasmawave_off(self, force: bool = False) -> None:
-        """Turn off plasma wave."""
+        """Turn off plasma wave (skipped if already off unless forced; see async_plasmawave_on)."""
 
         if force or self._plasma_on:
             self._plasma_on = False
@@ -434,6 +524,74 @@ class WinixDeviceWrapper:
 
             self._logger.debug("%s => set plasmawave=off", self._alias)
             await self._driver.plasmawave_off()
+
+    def _plan_set_state(
+        self,
+        on: bool | None,
+        mode: str | None,
+        airflow: str | None,
+        plasmawave: bool | None,
+    ) -> list[tuple[str, Callable[[], Awaitable[None]]]]:
+        """Return the cloud requests for a set_state, in order: power, mode, airflow, PlasmaWave.
+
+        Fields not given are not sent. A mode or airflow implies power on; an airflow without a
+        mode implies Manual. Combinations are validated by the caller (service schema).
+        """
+        driver: AirPurifierDriver = self._driver
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if on is False:
+            steps.append(("power=off", driver.turn_off))
+        elif on is True or mode is not None or airflow is not None:
+            steps.append(("power=on", driver.turn_on))
+
+        if mode == "sleep" or (mode in (None, "manual") and airflow == AIRFLOW_SLEEP):
+            if mode == "manual":
+                steps.append(("mode=manual", driver.manual))
+            steps.append(("airflow=sleep", driver.sleep))
+        elif mode == "auto":
+            steps.append(("mode=auto", driver.auto))
+        elif mode == "manual" or airflow is not None:
+            steps.append(("mode=manual", driver.manual))
+            if airflow is not None:
+                steps.append((f"airflow={airflow}", getattr(driver, airflow)))
+
+        if plasmawave is not None:
+            steps.append(
+                (
+                    f"plasmawave={'on' if plasmawave else 'off'}",
+                    driver.plasmawave_on if plasmawave else driver.plasmawave_off,
+                )
+            )
+        return steps
+
+    async def async_set_state(
+        self,
+        on: bool | None = None,
+        mode: str | None = None,
+        airflow: str | None = None,
+        plasmawave: bool | None = None,
+    ) -> SetStateResult:
+        """Send an absolute state to the purifier: forced and not optimistic.
+
+        Every given field is sent (no cached-state guards), and the cached state is not touched:
+        it changes only when the cloud reports it (next poll). Stops at the first failed request
+        and reports how many requests succeeded. Run it under command_lock.
+        """
+        plan = self._plan_set_state(on, mode, airflow, plasmawave)
+        done = 0
+        for name, send in plan:
+            self._logger.debug("%s => set_state %s", self._alias, name)
+            try:
+                await send()
+            except WinixCommandError as err:
+                return SetStateResult(len(plan), done, err.code, str(err))
+            except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
+                self._logger.warning(
+                    "%s => set_state %s failed: %s", self._alias, name, err
+                )
+                return SetStateResult(len(plan), done, "unknown", str(err))
+            done += 1
+        return SetStateResult(len(plan), done)
 
     @property
     def is_child_lock_on(self) -> bool | None:
@@ -481,27 +639,31 @@ class WinixDeviceWrapper:
         return True
 
     async def async_sleep(self) -> None:
-        """Turn the purifier in Manual mode with Sleep airflow. Plasma state is left unchanged."""
+        """Turn the purifier in Manual mode with Sleep airflow. Plasma state is left unchanged.
 
-        if not self._sleep:
-            self._sleep = True
-            self._auto = False
-            self._manual = False
-            self._state[ATTR_AIRFLOW] = AIRFLOW_SLEEP
-            self._state[ATTR_MODE] = MODE_MANUAL
+        Always sent (no cached-state guard).
+        """
+        self._sleep = True
+        self._auto = False
+        self._manual = False
+        self._state[ATTR_AIRFLOW] = AIRFLOW_SLEEP
+        self._state[ATTR_MODE] = MODE_MANUAL
 
-            self._logger.debug("%s => set mode=sleep", self._alias)
-            await self._driver.sleep()
+        self._logger.debug("%s => set mode=sleep", self._alias)
+        await self._driver.sleep()
 
     async def async_set_speed(self, speed) -> None:
         """Set the device fan speed."""
 
         if self.is_air_purifier:
-            self._state[ATTR_AIRFLOW] = speed
-
-            # Setting speed requires the fan to be in manual mode
+            # Setting speed requires the fan to be on and in manual mode
             await self.async_ensure_on()
             await self.async_set_mode(MODE_MANUAL)
+
+            # After set_mode, which clears the airflow it can't know: the optimistic state is
+            # Manual at the requested speed.
+            self._state[ATTR_AIRFLOW] = speed
+            self._sleep = speed == AIRFLOW_SLEEP
 
             self._logger.debug("%s => set speed=%s", self._alias, speed)
             await getattr(self._driver, speed)()
@@ -533,13 +695,13 @@ class WinixDeviceWrapper:
             await self.async_sleep()
         elif preset_mode == PRESET_MODE_AUTO:
             await self.async_set_mode(MODE_AUTO)
-            await self.async_plasmawave_on()
+            await self.async_plasmawave_on(True)
         elif preset_mode == PRESET_MODE_AUTO_PLASMA_OFF:
             await self.async_set_mode(MODE_AUTO)
             await self.async_plasmawave_off(True)
         elif preset_mode == PRESET_MODE_MANUAL:
             await self.async_set_mode(MODE_MANUAL)
-            await self.async_plasmawave_on()
+            await self.async_plasmawave_on(True)
         elif preset_mode == PRESET_MODE_MANUAL_PLASMA_OFF:
             await self.async_set_mode(MODE_MANUAL)
             await self.async_plasmawave_off(True)

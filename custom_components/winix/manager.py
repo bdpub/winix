@@ -1,11 +1,13 @@
 """The Winix component."""
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
 from winix import WinixAccount, auth
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HassJob, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import (
@@ -15,12 +17,10 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .const import LOGGER, WINIX_DOMAIN
-from .device_wrapper import WinixDeviceWrapper
-from .driver import WinixTransientError
+from .device_wrapper import WinixDeviceWrapper, async_run_exclusive
 from .helpers import Helpers
 from .model import ModelsInfo
 
-RETRY_INTERVAL_SECONDS = 15
 STATE_REFRESH_DELAY = 4
 
 
@@ -50,8 +50,12 @@ class WinixEntity(CoordinatorEntity):
 
     @property
     def available(self) -> bool:
-        """Return True if entity is available."""
-        return self.device_wrapper.is_connected
+        """Return True if the device is connected and its polls work (debounced in the wrapper)."""
+        return self.device_wrapper.is_available
+
+    async def _async_command[T](self, func: Callable[[], Awaitable[T]]) -> T:
+        """Run a command sequence under the device's lock, to its end (see async_run_exclusive)."""
+        return await async_run_exclusive(self.device_wrapper.command_lock, func)
 
     def _async_write_state_and_schedule_refresh(self) -> None:
         """Write optimistic state and schedule a delayed coordinator refresh."""
@@ -89,7 +93,7 @@ class WinixManager(DataUpdateCoordinator):
         self._device_wrappers: list[WinixDeviceWrapper] = []
         self._auth_response = auth_response
         self._client = client
-        self._retry_on_error = False
+        self._polled_once = False
         self.models: ModelsInfo = ModelsInfo()
 
         super().__init__(
@@ -101,25 +105,33 @@ class WinixManager(DataUpdateCoordinator):
         )
 
     async def _async_update_data(self) -> None:
-        """Fetch the latest data from the source. This overrides the method in DataUpdateCoordinator."""
+        """Fetch the latest data from the source. This overrides the method in DataUpdateCoordinator.
+
+        Each device is polled on its own: one device's failure doesn't stop the others updating.
+        A failed device keeps its last state and turns unavailable only after a few failures in a
+        row (WinixDeviceWrapper.is_available). Only the first refresh fails as a whole (if no device
+        could be polled), so that setup is retried.
+        """
 
         LOGGER.info("Updating devices")
-        try:
-            for device_wrapper in self._device_wrappers:
+        failed = 0
+        for device_wrapper in self._device_wrappers:
+            try:
                 await device_wrapper.update()
-            self._retry_on_error = False
-        except WinixTransientError as err:
-            if not self._retry_on_error:
-                self._retry_on_error = True
-                raise UpdateFailed(
-                    f"Transient error during update ({err}), will retry in {RETRY_INTERVAL_SECONDS} seconds",
-                    retry_after=RETRY_INTERVAL_SECONDS,
-                ) from err
+            except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
+                failed += 1
+                LOGGER.warning(
+                    "%s: poll failed (%d in a row%s): %s",
+                    device_wrapper.device_stub.alias,
+                    device_wrapper.failed_polls,
+                    "" if device_wrapper.is_available else ", unavailable",
+                    err,
+                    exc_info=not isinstance(err, HomeAssistantError),
+                )
 
-            self._retry_on_error = False
-            raise UpdateFailed(
-                f"Retry failed ({err}), resuming normal polling"
-            ) from err
+        if failed and failed == len(self._device_wrappers) and not self._polled_once:
+            raise UpdateFailed("No Winix device could be polled")
+        self._polled_once = True
 
     def update_features(self) -> None:
         """Update the supported features based on the current state."""
