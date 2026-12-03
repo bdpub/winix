@@ -8,6 +8,14 @@
         },
         "description": "Set up Winix integration. Login with your mobile app credentials.",
         "title": "Winix"
+      },
+      "reconfigure": {
+        "title": "Change the Winix login",
+        "description": "Sign in with the Winix login whose purifiers Home Assistant should use. Existing purifiers keep their entities; purifiers on the new login are added.",
+        "data": {
+          "username": "[%key:common::config_flow::data::username%]",
+          "password": "[%key:common::config_flow::data::password%]"
+        }
       }
     },
     "error": {
@@ -16,7 +24,9 @@
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "abort": {
-      "already_configured": "This Winix account is already set up. To pick up a purifier added to the account, reload the Winix integration (it signs in fresh)."
+      "already_configured": "This Winix account is already set up. To pick up a purifier added to the account, reload the Winix integration (it signs in fresh).",
+      "reconfigure_successful": "The Winix login was changed.",
+      "login_in_other_entry": "Another Winix entry already uses this login. Delete that entry first, then change the login here."
     }
   },
   "services": {

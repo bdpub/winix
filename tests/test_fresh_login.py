@@ -68,3 +68,36 @@ async def test_second_entry_for_the_same_account_is_refused(hass: HomeAssistant)
         r = await hass.config_entries.flow.async_configure(r["flow_id"], {CONF_USERNAME: "owner@example.com", CONF_PASSWORD: "y"})
     assert r["type"] is FlowResultType.ABORT and r["reason"] == "already_configured"
     login.assert_not_called()
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_reconfigure_changes_the_login_and_keeps_the_entry(hass: HomeAssistant) -> None:
+    from .common import FRESH_AUTH  # noqa: TID251, PLC0415
+
+    entry = MockConfigEntry(domain=WINIX_DOMAIN, unique_id="old@example.com", data={CONF_USERNAME: "old@example.com", CONF_PASSWORD: "a", WINIX_AUTH_RESPONSE: {}})
+    entry.add_to_hass(hass)
+    r = await entry.start_reconfigure_flow(hass)
+    assert r["type"] is FlowResultType.FORM and r["step_id"] == "reconfigure"
+    with (
+        patch("custom_components.winix.config_flow.Helpers.async_login", return_value=FRESH_AUTH),
+        patch("homeassistant.config_entries.ConfigEntries.async_reload", return_value=True) as reload,
+    ):
+        r = await hass.config_entries.flow.async_configure(r["flow_id"], {CONF_USERNAME: "new@example.com", CONF_PASSWORD: "b"})
+    assert r["type"] is FlowResultType.ABORT and r["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_USERNAME] == "new@example.com" and entry.data[CONF_PASSWORD] == "b"
+    assert entry.unique_id == "new@example.com"
+    assert len(hass.config_entries.async_entries(WINIX_DOMAIN)) == 1
+    reload.assert_called_once()
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_reconfigure_refuses_a_login_another_entry_uses(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=WINIX_DOMAIN, data={CONF_USERNAME: "old@example.com", CONF_PASSWORD: "a"})
+    entry.add_to_hass(hass)
+    MockConfigEntry(domain=WINIX_DOMAIN, data={CONF_USERNAME: "new@example.com", CONF_PASSWORD: "b"}).add_to_hass(hass)
+    r = await entry.start_reconfigure_flow(hass)
+    with patch("custom_components.winix.config_flow.Helpers.async_login") as login:
+        r = await hass.config_entries.flow.async_configure(r["flow_id"], {CONF_USERNAME: "New@Example.com", CONF_PASSWORD: "b"})
+    assert r["type"] is FlowResultType.ABORT and r["reason"] == "login_in_other_entry"
+    assert entry.data[CONF_USERNAME] == "old@example.com"
+    login.assert_not_called()

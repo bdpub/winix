@@ -124,6 +124,13 @@ response_variable: result
     Create a second Winix account with no devices linked. Then from your main account, navigate to `Device Settings > Device Sharing > Add a user` and invite the second account.
 
 
+## One Winix login per Home Assistant (bd fork)
+A Winix login sees only its own purifiers, so all of them should be on the login Home Assistant uses. If a new
+purifier doesn't appear after a reload, it's on another login: use **Settings → Devices & services → Winix → ⋮ →
+Reconfigure** to switch the entry to the login that sees every purifier (existing entities are kept; they're keyed by
+each purifier's MAC). Don't add a second Winix entry: it polls shared purifiers twice. The set-up refuses a second
+entry for the same login, and every start signs in fresh.
+
 ## Language Support
 
 Entity names and states are displayed in the language configured in Home Assistant. English and Korean are verified; German, French, Dutch, and Japanese are machine-translated. Corrections are welcome via pull request.

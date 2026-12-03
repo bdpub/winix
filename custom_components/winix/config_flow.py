@@ -85,6 +85,40 @@ class WinixFlowHandler(config_entries.ConfigFlow, domain=WINIX_DOMAIN):
             errors=errors,
         )
 
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the Winix login of the existing entry (bd.5). Entities stay: they're keyed by each purifier's MAC.
+
+        Use it when the purifiers Home Assistant should see are on another login: a login only sees its own
+        purifiers, and adding a second entry polls shared purifiers twice.
+        """
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            username = user_input[CONF_USERNAME]
+            if any(
+                e.entry_id != entry.entry_id
+                and str(e.data.get(CONF_USERNAME, "")).lower() == username.lower()
+                for e in self._async_current_entries(include_ignore=False)
+            ):
+                return self.async_abort(reason="login_in_other_entry")
+            result = await self._validate_input(username, user_input[CONF_PASSWORD])
+            errors = result["errors"] or {}
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=username,
+                    data={
+                        **entry.data,
+                        CONF_USERNAME: username,
+                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        WINIX_AUTH_RESPONSE: result[WINIX_AUTH_RESPONSE],
+                    },
+                )
+        schema = self.add_suggested_values_to_schema(
+            AUTH_DATA_SCHEMA, {CONF_USERNAME: entry.data.get(CONF_USERNAME, "")}
+        )
+        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)
+
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
         # pylint: disable=unused-argument
         """Handle reauthentication."""
