@@ -38,3 +38,5 @@ pyproject.toml
 pylint/
 config/
 .vscode/
+# local test environments
+.venv/
