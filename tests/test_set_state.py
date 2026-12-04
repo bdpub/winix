@@ -99,14 +99,14 @@ def ctrl(device: str):
         ({"plasmawave": True}, [(PLASMA, ON)]),
         ({"on": True}, [(POWER, ON)]),
         ({"on": False}, [(POWER, OFF)]),
-        ({"mode": "auto"}, [(POWER, ON), (MODE, AUTO)]),
+        ({"mode": "auto"}, [(MODE, AUTO)]),
         (
             {"mode": "auto", "plasmawave": False},
-            [(POWER, ON), (MODE, AUTO), (PLASMA, OFF)],
+            [(MODE, AUTO), (PLASMA, OFF)],
         ),
-        ({"airflow": "medium"}, [(POWER, ON), (MODE, MANUAL), (AIRFLOW, MEDIUM)]),
-        ({"mode": "manual"}, [(POWER, ON), (MODE, MANUAL)]),
-        ({"mode": "sleep"}, [(POWER, ON), (AIRFLOW, SLEEP)]),
+        ({"airflow": "medium"}, [(MODE, MANUAL), (AIRFLOW, MEDIUM)]),
+        ({"mode": "manual"}, [(MODE, MANUAL)]),
+        ({"mode": "sleep"}, [(AIRFLOW, SLEEP)]),
         (
             {"airflow": "turbo", "on": True},
             [(POWER, ON), (MODE, MANUAL), (AIRFLOW, TURBO)],
@@ -116,7 +116,8 @@ def ctrl(device: str):
 async def test_set_state_order_and_skipped_fields(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry, fields, expected
 ) -> None:
-    """Power first, then mode, airflow, PlasmaWave; fields not given are not sent."""
+    """Power first, then mode, airflow, PlasmaWave; fields not given are not sent; a running purifier
+    gets no power-on unless `on: true` is given (it would turn PlasmaWave on)."""
     response = await set_state(hass, FAN_LIVING, **fields)
 
     assert cloud.controls() == [(LIVING, attr, value) for attr, value in expected]
@@ -126,11 +127,11 @@ async def test_set_state_order_and_skipped_fields(
 async def test_set_state_forced(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry
 ) -> None:
-    """Already on, in Auto, PlasmaWave off: everything is still sent (no cached-state guards)."""
+    """Already in Auto with PlasmaWave off: mode and PlasmaWave are still sent (no cached-state guards).
+    Power-on is the one exception: not sent to a running purifier (it would turn PlasmaWave on)."""
     response = await set_state(hass, FAN_LIVING, mode="auto", plasmawave=False)
 
     assert cloud.controls() == [
-        (LIVING, POWER, ON),
         (LIVING, MODE, AUTO),
         (LIVING, PLASMA, OFF),
     ]
@@ -226,7 +227,7 @@ async def test_set_state_server_error_raises_without_response(
         Rule(lambda r: r.kind == "ctrl" and r.attr == AIRFLOW, status=503, count=2)
     )
 
-    with pytest.raises(HomeAssistantError, match=r"http_503 after 2 of 3 steps"):
+    with pytest.raises(HomeAssistantError, match=r"http_503 after 1 of 2 steps"):
         await hass.services.async_call(
             WINIX_DOMAIN,
             "set_state",
@@ -243,7 +244,7 @@ async def test_set_state_server_error_once_is_retried(
 
     response = await set_state(hass, FAN_LIVING, mode="auto")
 
-    assert response == {FAN_LIVING: {"ok": True, "steps": 2, "error": None}}
+    assert response == {FAN_LIVING: {"ok": True, "steps": 1, "error": None}}
 
 
 async def test_set_state_request_timeout(
@@ -259,9 +260,9 @@ async def test_set_state_request_timeout(
     async with asyncio.timeout(5):
         response = await set_state(hass, FAN_LIVING, mode="manual", airflow="low")
 
-    assert response == {FAN_LIVING: {"ok": False, "steps": 1, "error": "timeout"}}
+    assert response == {FAN_LIVING: {"ok": False, "steps": 0, "error": "timeout"}}
     # Not retried (outcome unknown), nothing after it sent
-    assert cloud.controls() == [(LIVING, POWER, ON), (LIVING, MODE, MANUAL)]
+    assert cloud.controls() == [(LIVING, MODE, MANUAL)]
 
 
 async def test_poll_timeout(
@@ -318,13 +319,11 @@ async def test_lock_serialises_person_and_set_state_on_one_device(
     await asyncio.gather(ours, person)
 
     assert cloud.controls() == [
-        # set_state, whole
-        (LIVING, POWER, ON),
+        # set_state, whole (no power-on: the purifier is running)
         (LIVING, MODE, MANUAL),
         (LIVING, AIRFLOW, HIGH),
         (LIVING, PLASMA, OFF),
         # then the person's set_percentage(50)
-        (LIVING, POWER, ON),
         (LIVING, MODE, MANUAL),
         (LIVING, AIRFLOW, MEDIUM),
     ]
@@ -365,8 +364,8 @@ async def test_command_not_cancelled_halfway(
 
     with pytest.raises(asyncio.CancelledError):
         await task
-    await wait_until(lambda: len(cloud.controls()) == 4)
-    assert [c[1] for c in cloud.controls()] == [POWER, MODE, AIRFLOW, PLASMA]
+    await wait_until(lambda: len(cloud.controls()) == 3)
+    assert [c[1] for c in cloud.controls()] == [MODE, AIRFLOW, PLASMA]
 
     # The lock was released after the sequence: a next command goes through
     response = await set_state(hass, FAN_LIVING, plasmawave=True)
@@ -521,7 +520,6 @@ async def test_set_percentage_optimistic_state_is_requested_speed(
     assert state.attributes["airflow"] == "medium"
     assert state.attributes[ATTR_PERCENTAGE] == 50
     assert cloud.controls() == [
-        (LIVING, POWER, ON),
         (LIVING, MODE, MANUAL),
         (LIVING, AIRFLOW, MEDIUM),
     ]
@@ -551,7 +549,6 @@ async def test_set_preset_auto_optimistic_airflow_unknown(
     assert state.attributes[ATTR_PRESET_MODE] == "Auto (PlasmaWave off)"
     assert state.attributes["airflow"] is None
     assert cloud.controls() == [
-        (LIVING, POWER, ON),
         (LIVING, MODE, AUTO),
         (LIVING, PLASMA, OFF),
     ]
@@ -560,12 +557,13 @@ async def test_set_preset_auto_optimistic_airflow_unknown(
 async def test_fan_actions_forced(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry
 ) -> None:
-    """A person's action is sent even when the cache says it's already so (the cache can be stale)."""
-    # Already on in Auto: turn_on still sends power and Auto
+    """A person's action is sent even when the cache says it's already so (the cache can be stale),
+    except power-on to a running purifier (it would turn PlasmaWave on; beta.4)."""
+    # Already on in Auto: turn_on still sends Auto
     await hass.services.async_call(
         FAN_DOMAIN, "turn_on", {ATTR_ENTITY_ID: FAN_LIVING}, blocking=True
     )
-    assert cloud.controls() == [(LIVING, POWER, ON), (LIVING, MODE, AUTO)]
+    assert cloud.controls() == [(LIVING, MODE, AUTO)]
 
     cloud.requests.clear()
     await hass.services.async_call(
@@ -577,3 +575,34 @@ async def test_fan_actions_forced(
     assert cloud.controls() == [(LIVING, POWER, OFF), (LIVING, POWER, OFF)]
     assert hass.states.get(FAN_LIVING).state == "off"
     assert cloud.polls() == 0
+
+
+async def test_speed_change_on_a_running_purifier_leaves_plasmawave_off(
+    hass: HomeAssistant, cloud: FakeWinixCloud, entry
+) -> None:
+    """beta.4: a person's (or the automation's) speed change sends no power-on to a running purifier,
+    so the C909 doesn't turn PlasmaWave back on (2026-12-04 night)."""
+    await hass.services.async_call(
+        FAN_DOMAIN, "set_percentage", {ATTR_ENTITY_ID: FAN_LIVING, ATTR_PERCENTAGE: 50}, blocking=True
+    )
+    assert (LIVING, POWER, ON) not in cloud.controls()
+    assert cloud.attributes[LIVING][PLASMA] == OFF
+
+
+async def test_set_state_powers_on_a_purifier_that_is_off(
+    hass: HomeAssistant, cloud: FakeWinixCloud, entry
+) -> None:
+    """Off (as last reported): a mode change powers it on first; PlasmaWave false fixes the side effect."""
+    await hass.services.async_call(FAN_DOMAIN, "turn_off", {ATTR_ENTITY_ID: FAN_LIVING}, blocking=True)
+    cloud.requests.clear()
+    await set_state(hass, FAN_LIVING, mode="auto", plasmawave=False)
+    assert cloud.controls() == [(LIVING, POWER, ON), (LIVING, MODE, AUTO), (LIVING, PLASMA, OFF)]
+    assert cloud.attributes[LIVING][PLASMA] == OFF
+
+
+async def test_set_state_explicit_on_is_always_sent(
+    hass: HomeAssistant, cloud: FakeWinixCloud, entry
+) -> None:
+    """`on: true` is the caller's explicit ask: sent even to a running purifier."""
+    await set_state(hass, FAN_LIVING, on=True, plasmawave=False)
+    assert cloud.controls() == [(LIVING, POWER, ON), (LIVING, PLASMA, OFF)]

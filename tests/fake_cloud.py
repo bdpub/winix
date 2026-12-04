@@ -121,6 +121,9 @@ class FakeWinixCloud:
 
         if request.kind == "ctrl":
             self.attributes[request.device][request.attr] = request.value
+            if request.attr == "A02" and request.value == "1":
+                # like a real C909 (2026-12-04): a power-on command turns PlasmaWave on, even when already on
+                self.attributes[request.device]["A07"] = "1"
             return FakeResponse(200)
         if request.kind == "conn":
             connected = self.connected.get(request.device, False)

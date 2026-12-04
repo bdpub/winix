@@ -436,7 +436,15 @@ class WinixDeviceWrapper:
         return self._sleep
 
     async def async_ensure_on(self) -> None:
-        """Power the device on. Always sent (no cached-state guard): the cache can be stale."""
+        """Power the device on, unless it's known to be on.
+
+        bd.5-beta.4: a power-on command turns PlasmaWave back on on the C909 even when the purifier is
+        already running (2026-12-04 night: PlasmaWave came on after 30 of 55 speed commands, 0 of 16
+        before beta.1 made this step unconditional). So it's sent only when the purifier is off or its
+        state is unknown; everything else stays forced.
+        """
+        if self._on and self._state.get(ATTR_POWER) == ON_VALUE:
+            return
         self._on = True
         self._state[ATTR_POWER] = ON_VALUE
 
@@ -534,14 +542,19 @@ class WinixDeviceWrapper:
     ) -> list[tuple[str, Callable[[], Awaitable[None]]]]:
         """Return the cloud requests for a set_state, in order: power, mode, airflow, PlasmaWave.
 
-        Fields not given are not sent. A mode or airflow implies power on; an airflow without a
-        mode implies Manual. Combinations are validated by the caller (service schema).
+        Fields not given are not sent. A mode or airflow implies power on, sent only when the purifier
+        isn't known to be on (a power-on command turns PlasmaWave on on the C909; an explicit `on: true`
+        is always sent). An airflow without a mode implies Manual. Combinations are validated by the
+        caller (service schema).
         """
         driver: AirPurifierDriver = self._driver
         steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
         if on is False:
             steps.append(("power=off", driver.turn_off))
-        elif on is True or mode is not None or airflow is not None:
+        elif on is True or (
+            (mode is not None or airflow is not None)
+            and not (self._on and self._state.get(ATTR_POWER) == ON_VALUE)
+        ):
             steps.append(("power=on", driver.turn_on))
 
         if mode == "sleep" or (mode in (None, "manual") and airflow == AIRFLOW_SLEEP):

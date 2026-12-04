@@ -74,6 +74,9 @@ response_variable: result
 
 - `entity_id` is required (one or more Winix purifier fans). All other fields are optional; only the fields given are sent, in this order: power, mode, airflow, PlasmaWave. A `mode` or `airflow` turns the purifier on first; an `airflow` without a `mode` sets Manual. `on: false` turns it off (give no other fields with it); `mode: auto` takes no `airflow`.
 - **Forced:** every given field is sent, even if Home Assistant already shows that state.
+  One exception: power-on is sent only when the purifier isn't known to be on, or when `on: true` is given. On the
+  C909 a power-on command turns PlasmaWave back on even when the purifier is already running; pass
+  `plasmawave: false` with `on: true` if you want it off.
 - **Not optimistic:** the entity doesn't change when the command is sent, only when the cloud reports the new state (next poll, every 30 s; the cloud can take a few minutes to report a change). Nothing is refreshed after the call.
 - An unknown or unavailable purifier is an error (a standard fan action would skip an unavailable one silently); nothing is sent then.
 - **Response**, per entity: `ok` (all requests succeeded), `steps` (how many cloud requests succeeded) and `error` (`null`, `timeout`, `connection`, `http_<status>` or `unknown`). For example `{"fan.winix_living_room": {"ok": false, "steps": 2, "error": "http_503"}}`: power and mode were sent, the airflow request failed twice, and PlasmaWave wasn't sent. After a `timeout` the outcome of that request is unknown (it may still have reached the purifier). Called without `response_variable`, a failure raises an error instead.

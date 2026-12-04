@@ -162,8 +162,8 @@ async def test_async_ensure_on() -> None:
         assert wrapper.is_on
         assert turn_on.call_count == 1
 
-        await wrapper.async_ensure_on()  # Again: sent again (no cached-state guard)
-        assert turn_on.call_count == 2
+        await wrapper.async_ensure_on()  # Again: known on, so not sent (power-on turns PlasmaWave on; beta.4)
+        assert turn_on.call_count == 1
 
 
 async def test_async_turn_off() -> None:
