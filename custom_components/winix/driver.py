@@ -1,7 +1,11 @@
 """The WinixDriver component."""
 
 import asyncio
+from collections.abc import Callable
 from enum import Enum, unique
+import json as jsonlib
+import time
+from typing import Any
 
 import aiohttp
 
@@ -94,6 +98,11 @@ class WinixDriver:
     category_keys: dict[str, str] | None = None
     state_keys: dict[str, dict[str, str]] | None = None
 
+    # Raw attributes for the command trace: the device's state (compared between polls) and
+    # context recorded with each poll.
+    trace_state_keys: tuple[str, ...] = ()
+    trace_context_keys: tuple[str, ...] = ()
+
     def __init__(
         self, device_id: str, client: aiohttp.ClientSession, identity_id: str
     ) -> None:
@@ -101,6 +110,46 @@ class WinixDriver:
         self.device_id = device_id
         self._client = client
         self._identity_id = identity_id
+        # Called once per control request (each attempt) for the command trace:
+        # attr, value, t0 (epoch ms), ms, result, http, code, msg.
+        self.on_request: Callable[..., None] | None = None
+        # The last state report's own metadata (creationTime in epoch ms, rssi), from get_states.
+        self.last_report: dict[str, Any] = {}
+
+    def _trace_request(
+        self,
+        attr: str,
+        value: str,
+        t0: int,
+        started: float,
+        result: str,
+        http: int | None,
+        body: str | None = None,
+    ) -> None:
+        """Hand one control request to the command trace (never raises)."""
+        if self.on_request is None:
+            return
+        code = msg = None
+        if body:
+            try:
+                headers = jsonlib.loads(body).get("headers") or {}
+                code = headers.get("resultCode")
+                msg = headers.get("resultMessage")
+            except (ValueError, AttributeError):
+                pass
+        try:
+            self.on_request(
+                attr=attr,
+                value=value,
+                t0=t0,
+                ms=round((time.monotonic() - started) * 1000),
+                result=result,
+                http=http,
+                code=code,
+                msg=msg,
+            )
+        except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+            LOGGER.debug("Command trace failed", exc_info=True)
 
     async def _rpc_attr(self, attr: str, value: str) -> None:
         """Make a raw API call with the given attribute code and value.
@@ -120,13 +169,21 @@ class WinixDriver:
         )
 
         for attempt in range(2):
+            t0 = int(time.time() * 1000)
+            started = time.monotonic()
             try:
                 async with asyncio.timeout(REQUEST_TIMEOUT):
                     response = await self._client.get(url)
                     response.raise_for_status()
                     raw_resp = await response.text()
                 LOGGER.debug("_rpc_attr response=%s", raw_resp)
+                self._trace_request(
+                    attr, value, t0, started, "ok", response.status, raw_resp
+                )
             except aiohttp.ClientResponseError as err:
+                self._trace_request(
+                    attr, value, t0, started, f"http_{err.status}", err.status
+                )
                 # These responses are transient and may resolve on retry
                 if err.status in [500, 503]:
                     if attempt == 0:
@@ -142,10 +199,12 @@ class WinixDriver:
                 ) from err
 
             except aiohttp.ClientError as err:
+                self._trace_request(attr, value, t0, started, "connection", None)
                 raise WinixCommandError(
                     f"Error communicating with Winix: {err}", "connection"
                 ) from err
             except TimeoutError as err:
+                self._trace_request(attr, value, t0, started, "timeout", None)
                 raise WinixCommandError(
                     "Timeout communicating with Winix", "timeout"
                 ) from err
@@ -174,6 +233,8 @@ class WinixDriver:
             'body': {'deviceId': '847207688172_38hfydh49n', 'connYn': 'Y', 'updateTime': 1795417595898, 'sessionId': 'd9143ecd-ece0-40fe-b657-0db41d1d88d7', 'utcDatetime': '2026-11-23 07:06:35.035', 'utcTimestamp': 1795417595, 'deviceGroup': 'Air01', 'modelId': 'C610_US'}
         }
         """
+
+        self.last_report = {}
 
         # First get the device connection status, and if connected, then get the device state data. If not connected, return empty dicts.
         try:
@@ -250,7 +311,13 @@ class WinixDriver:
 
         try:
             LOGGER.debug(json)
-            payload = json["body"]["data"][0]["attributes"]
+            data = json["body"]["data"][0]
+            payload = data["attributes"]
+            # The report's own time and signal (for the command trace and reported_at)
+            self.last_report = {
+                "creationTime": data.get("creationTime"),
+                "rssi": data.get("rssi"),
+            }
         except Exception as err:  # pylint: disable=broad-except # noqa: BLE001
             LOGGER.error("Error parsing response json, received %s", json, exc_info=err)
 
@@ -276,6 +343,9 @@ class WinixDriver:
 
 class AirConditionerDriver(WinixDriver):
     """Winix Air Conditioner driver (deviceGroup "Acn01", modelId "AC100")."""
+
+    trace_state_keys = ("C02", "C03", "C04", "C05", "C07", "C10")
+    trace_context_keys = ("S01",)
 
     category_keys = {
         ATTR_POWER_CONSUMPTION: "S06",
@@ -340,6 +410,11 @@ class AirPurifierDriver(WinixDriver):
 
     # pylint: disable=line-too-long
     PARAM_URL = "https://us.api.winix-iot.com/common/event/param/devices/{deviceid}"
+
+    # power, mode, airflow, PlasmaWave; then air quality (A05) and ambient light (S14, which
+    # drives Auto's sleep airflow in the dark)
+    trace_state_keys = ("A02", "A03", "A04", "A07")
+    trace_context_keys = ("A05", "S14")
 
     category_keys = {
         ATTR_POWER: "A02",
@@ -485,6 +560,9 @@ class AirPurifierDriver(WinixDriver):
 
 class DehumidifierDriver(WinixDriver):
     """Winix Dehumidifier driver."""
+
+    trace_state_keys = ("D02", "D03", "D04", "D05", "D13", "D15")
+    trace_context_keys = ("D10", "D11")
 
     category_keys = {
         ATTR_POWER: "D02",

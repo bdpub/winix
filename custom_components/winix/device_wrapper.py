@@ -54,12 +54,17 @@ from .driver import (
 )
 from .model import ModelsInfo
 from .stub import MyWinixDeviceStub
+from .trace import CommandTrace, iso_ms
 
 _LOGGER = logging.getLogger(__name__)
 
 # A device shows as unavailable only after this many polls in a row have failed, so one failed
 # poll doesn't flip it (and add offline/online rows downstream).
 UNAVAILABLE_AFTER_FAILED_POLLS = 3
+
+# Where the cached state last came from: a poll of the cloud, or a command's optimistic write.
+STATE_SOURCE_POLL = "poll"
+STATE_SOURCE_OPTIMISTIC = "optimistic"
 
 SET_STATE_MODES = ("auto", "manual", "sleep")
 SET_STATE_AIRFLOWS = ("low", "medium", "high", "turbo", "sleep")
@@ -85,7 +90,10 @@ class SetStateResult:
 
 
 async def async_run_exclusive[T](
-    lock: asyncio.Lock, func: Callable[[], Awaitable[T]]
+    lock: asyncio.Lock,
+    func: Callable[[], Awaitable[T]],
+    trace: CommandTrace | None = None,
+    cmd: str | None = None,
 ) -> T:
     """Run one command sequence on a device while holding the device's lock.
 
@@ -93,8 +101,17 @@ async def async_run_exclusive[T](
     automation's). Once started, the sequence runs to its end even if the caller is cancelled
     (a half-applied command is worse than a late one); the cancellation is passed on afterwards.
     Each request has its own timeout in the driver, so this always ends.
+
+    trace/cmd: the device's command trace and the command's id (the service call's context id),
+    so each cloud request in the sequence is recorded under it. The trace can never fail or delay
+    the command: every trace call is guarded, and a finished window's event is handed over outside
+    the lock (before it, and after it for a window that closed during the sequence).
     """
+    if trace is not None:
+        _trace_guarded(trace.close_expired)
     async with lock:
+        if trace is not None:
+            _trace_guarded(trace.command_started, cmd)
         task = asyncio.get_running_loop().create_task(func())
         caller_cancelled = False
         while not task.done():
@@ -105,12 +122,36 @@ async def async_run_exclusive[T](
                     caller_cancelled = True
             except Exception:  # noqa: BLE001 # pylint: disable=broad-except
                 pass  # re-raised by task.result() below
-        if caller_cancelled:
-            _LOGGER.debug("Command sequence finished after its caller was cancelled")
-            if not task.cancelled():
-                task.exception()  # retrieved: nobody is waiting for it any more
-            raise asyncio.CancelledError
-        return task.result()
+        if trace is not None:
+            _trace_guarded(trace.command_finished)
+    if trace is not None:
+        _trace_guarded(trace.flush)
+    if caller_cancelled:
+        _LOGGER.debug("Command sequence finished after its caller was cancelled")
+        if not task.cancelled():
+            task.exception()  # retrieved: nobody is waiting for it any more
+        raise asyncio.CancelledError
+    return task.result()
+
+
+def _trace_guarded(call: Callable[..., Any], *args: Any) -> None:
+    """Call into the command trace; instrumentation never breaks a command or a poll."""
+    try:
+        call(*args)
+    except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+        _LOGGER.debug("Command trace failed", exc_info=True)
+
+
+def _error_code(err: BaseException) -> str:
+    """Return a short code for a failed poll: timeout, http_<status>, connection or error."""
+    cause = err.__cause__
+    if isinstance(err, TimeoutError) or isinstance(cause, TimeoutError):
+        return "timeout"
+    if isinstance(cause, aiohttp.ClientResponseError):
+        return f"http_{cause.status}"
+    if isinstance(cause, aiohttp.ClientError):
+        return "connection"
+    return "error"
 
 
 def _select_driver(
@@ -181,6 +222,14 @@ class WinixDeviceWrapper:
         self.command_lock = asyncio.Lock()
         self._failed_polls = 0
 
+        self._state_source: str | None = None
+        self.trace = CommandTrace(
+            self._driver.trace_state_keys,
+            self._driver.trace_context_keys,
+            device=device_stub.alias,
+        )
+        self._driver.on_request = self.trace.request
+
     async def async_initialize(self, token: str, uuid: str, models: ModelsInfo) -> None:
         """Fetch product-type-specific initialization data."""
         if self.is_air_purifier:
@@ -207,11 +256,16 @@ class WinixDeviceWrapper:
         """
         try:
             state, raw_state, connected = await self._driver.get_states()
-        except Exception:
+        except Exception as err:
             self._failed_polls += 1
+            _trace_guarded(lambda: self.trace.poll_failed(_error_code(err)))
             raise
         self._failed_polls = 0
         self._state, self._raw_state, self._connected = state, raw_state, connected
+        _trace_guarded(
+            lambda: self.trace.poll(raw_state, self._driver.last_report, connected)
+        )
+        self._state_source = STATE_SOURCE_POLL
 
         self._update_common_flags()
         if self.is_air_purifier:
@@ -287,6 +341,31 @@ class WinixDeviceWrapper:
     def is_connected(self) -> bool:
         """Return True if the cloud last reported the device as connected."""
         return self._connected
+
+    @property
+    def state_source(self) -> str | None:
+        """Return where the cached state last came from: "poll" or "optimistic" (None before a poll)."""
+        return self._state_source
+
+    @property
+    def reported_at(self) -> str | None:
+        """Return the purifier's own time of the last polled report (creationTime), ISO with ms.
+
+        For diagnostics only: as a fan attribute it would add a recorder row at every new report.
+        """
+        try:
+            return iso_ms(self.trace.last_creation_ms)
+        except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+            return None
+
+    @property
+    def reports_since_command(self) -> int | None:
+        """Return the polled reports made after the last command request (0-2; None before one)."""
+        try:
+            value = self.trace.reports_since_command
+        except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+            return None
+        return value if isinstance(value, int) else None
 
     @property
     def failed_polls(self) -> int:
@@ -447,6 +526,7 @@ class WinixDeviceWrapper:
             return
         self._on = True
         self._state[ATTR_POWER] = ON_VALUE
+        self._state_source = STATE_SOURCE_OPTIMISTIC
 
         self._logger.debug("%s => turned on", self._alias)
         await self._driver.turn_on()
@@ -463,6 +543,7 @@ class WinixDeviceWrapper:
         # Dehumidifiers may transition to AUTO_DRY_VALUE instead;
         # next refresh reconciles.
         self._state[ATTR_POWER] = OFF_VALUE
+        self._state_source = STATE_SOURCE_OPTIMISTIC
 
         self._logger.debug("%s => turned off", self._alias)
         await self._driver.turn_off()
@@ -486,6 +567,7 @@ class WinixDeviceWrapper:
                 self._manual = False
                 self._sleep = False
                 self._state[ATTR_MODE] = MODE_AUTO
+                self._state_source = STATE_SOURCE_OPTIMISTIC
                 self._state.pop(
                     ATTR_AIRFLOW, None
                 )  # chosen by the unit: unknown until reported
@@ -500,6 +582,7 @@ class WinixDeviceWrapper:
                 self._auto = False
                 self._sleep = False
                 self._state[ATTR_MODE] = MODE_MANUAL
+                self._state_source = STATE_SOURCE_OPTIMISTIC
 
                 self._logger.debug("%s => set mode=manual", self._alias)
                 await self._driver.manual()
@@ -508,6 +591,7 @@ class WinixDeviceWrapper:
                 return
             await self._driver.set_mode(mode)
             self._state[ATTR_MODE] = mode
+            self._state_source = STATE_SOURCE_OPTIMISTIC
 
     async def async_plasmawave_on(self, force: bool = False) -> None:
         """Turn on plasma wave.
@@ -519,6 +603,7 @@ class WinixDeviceWrapper:
         if force or not self._plasma_on:
             self._plasma_on = True
             self._state[ATTR_PLASMA] = ON_VALUE
+            self._state_source = STATE_SOURCE_OPTIMISTIC
 
             self._logger.debug("%s => set plasmawave=on", self._alias)
             await self._driver.plasmawave_on()
@@ -529,6 +614,7 @@ class WinixDeviceWrapper:
         if force or self._plasma_on:
             self._plasma_on = False
             self._state[ATTR_PLASMA] = OFF_VALUE
+            self._state_source = STATE_SOURCE_OPTIMISTIC
 
             self._logger.debug("%s => set plasmawave=off", self._alias)
             await self._driver.plasmawave_off()
@@ -660,6 +746,7 @@ class WinixDeviceWrapper:
         self._auto = False
         self._manual = False
         self._state[ATTR_AIRFLOW] = AIRFLOW_SLEEP
+        self._state_source = STATE_SOURCE_OPTIMISTIC
         self._state[ATTR_MODE] = MODE_MANUAL
 
         self._logger.debug("%s => set mode=sleep", self._alias)
@@ -676,6 +763,7 @@ class WinixDeviceWrapper:
             # After set_mode, which clears the airflow it can't know: the optimistic state is
             # Manual at the requested speed.
             self._state[ATTR_AIRFLOW] = speed
+            self._state_source = STATE_SOURCE_OPTIMISTIC
             self._sleep = speed == AIRFLOW_SLEEP
 
             self._logger.debug("%s => set speed=%s", self._alias, speed)
@@ -685,6 +773,7 @@ class WinixDeviceWrapper:
                 return
             await self._driver.set_fan_speed(speed)
             self._state[ATTR_AIRFLOW] = speed
+            self._state_source = STATE_SOURCE_OPTIMISTIC
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Turn the purifier on and put it in the new preset mode."""

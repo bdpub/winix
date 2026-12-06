@@ -15,11 +15,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_PASSWORD,
     CONF_USERNAME,
+    EVENT_HOMEASSISTANT_STOP,
     STATE_UNAVAILABLE,
     Platform,
     __version__,
 )
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import (
     aiohttp_client,
@@ -144,6 +145,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
 
     entry.runtime_data = manager
     await hass.config_entries.async_forward_entry_setups(entry, SUPPORTED_PLATFORMS)
+
+    @callback
+    def _flush_traces_on_stop(_: Event) -> None:
+        """Fire the open command windows' trace events before Home Assistant stops."""
+        manager.flush_traces("stop")
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _flush_traces_on_stop)
+    )
     setup_hass_services(hass)
 
     # Remove stale entities. Entities build their unique IDs from the lowercased
@@ -304,6 +314,11 @@ def async_remove(
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    # Open command windows would be lost with the device wrappers: fire their trace events now.
+    manager = getattr(entry, "runtime_data", None)
+    if isinstance(manager, WinixManager):
+        manager.flush_traces("unload")
+
     unload_ok = await hass.config_entries.async_unload_platforms(
         entry, SUPPORTED_PLATFORMS
     )

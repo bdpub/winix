@@ -66,8 +66,8 @@ class FakeResponse:
         return self._payload
 
     async def text(self) -> str:
-        """Return the text body."""
-        return '{"statusCode": 200}'
+        """Return the text body (a control request's answer)."""
+        return '{"statusCode":200,"headers":{"resultCode":"S100","resultMessage":""},"body":{}}'
 
 
 @dataclass
@@ -78,11 +78,16 @@ class FakeWinixCloud:
     connected: dict[str, bool] = field(default_factory=dict)
     requests: list[Request] = field(default_factory=list)
     rules: list[Rule] = field(default_factory=list)
+    # The purifier's own report time (epoch ms) and signal, as in the state response
+    creation_time: dict[str, int] = field(default_factory=dict)
+    rssi: dict[str, str] = field(default_factory=dict)
 
     def add_device(self, device_id: str, **attributes: str) -> None:
         """Add a device with its reported attributes (A02 power, A03 mode, ...)."""
         self.attributes[device_id] = dict(attributes)
         self.connected[device_id] = True
+        self.creation_time[device_id] = 1796544600000  # 2026-12-06T08:10:00.000Z
+        self.rssi[device_id] = "-55"
 
     def controls(self, device: str | None = None) -> list[tuple[str, str, str]]:
         """Return the control requests received so far: (device, attr, value)."""
@@ -141,7 +146,14 @@ class FakeWinixCloud:
                 "statusCode": 200,
                 "headers": {"resultCode": "S100", "resultMessage": ""},
                 "body": {
-                    "data": [{"attributes": dict(self.attributes[request.device])}]
+                    "deviceId": request.device,
+                    "data": [
+                        {
+                            "attributes": dict(self.attributes[request.device]),
+                            "rssi": self.rssi[request.device],
+                            "creationTime": self.creation_time[request.device],
+                        }
+                    ],
                 },
             },
         )

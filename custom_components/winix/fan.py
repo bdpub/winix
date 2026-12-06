@@ -51,6 +51,8 @@ from .device_wrapper import (
 )
 from .manager import WinixEntity, WinixManager
 
+ATTR_REPORTS_SINCE_COMMAND = "reports_since_command"
+ATTR_STATE_SOURCE = "state_source"
 ATTR_ON = "on"
 ATTR_MODE = "mode"
 ATTR_PLASMAWAVE = "plasmawave"
@@ -129,7 +131,10 @@ async def async_set_state_service(call: ServiceCall) -> ServiceResponse:
     purifiers = _find_purifiers(call.hass, call.data[ATTR_ENTITY_ID])
 
     results: list[SetStateResult] = await asyncio.gather(
-        *(purifier.async_set_state(**fields) for purifier in purifiers)
+        *(
+            purifier.async_set_state(cmd=call.context.id, **fields)
+            for purifier in purifiers
+        )
     )
     for purifier, result in zip(purifiers, results, strict=True):
         LOGGER.debug("set_state %s %s => %s", purifier.entity_id, fields, result)
@@ -184,6 +189,8 @@ async def async_setup_entry(
             if not hasattr(device, method):
                 continue
 
+            # Trace the commands under this call (the entity's own context may be stale)
+            device.async_set_context(service_call.context)
             await getattr(device, method)(**params)
 
     for service in FAN_SERVICES:
@@ -233,11 +240,29 @@ class WinixPurifier(WinixEntity, FanEntity):
         """
         return None
 
+    async def async_added_to_hass(self) -> None:
+        """Name this entity in the device's command trace events."""
+        await super().async_added_to_hass()
+        self.device_wrapper.trace.entity_id = self.entity_id
+
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Current airflow (low/medium/high/turbo/sleep), also in Auto, where it is otherwise hidden."""
+        """Extra attributes.
+
+        airflow: current airflow (low/medium/high/turbo/sleep), also in Auto, where it is otherwise
+        hidden. state_source: "optimistic" right after a person's fan action (what was requested),
+        "poll" once the cloud has reported. reports_since_command: polled reports the purifier made
+        after the last command request (0, 1, 2 = two or more; None before the first command), so a
+        stale report can be told from a fresh one. Both change only around commands (a few recorder
+        rows per command); the report time itself (creationTime) is in diagnostics and the command
+        trace, not here: it would add a row at every new report.
+        """
         state = self.device_wrapper.get_state()
-        return {ATTR_AIRFLOW: state.get(ATTR_AIRFLOW) if state else None}
+        return {
+            ATTR_AIRFLOW: state.get(ATTR_AIRFLOW) if state else None,
+            ATTR_STATE_SOURCE: self.device_wrapper.state_source,
+            ATTR_REPORTS_SINCE_COMMAND: self.device_wrapper.reports_since_command,
+        }
 
     @property
     def is_on(self) -> bool:
@@ -385,8 +410,13 @@ class WinixPurifier(WinixEntity, FanEntity):
         )
         self.async_write_ha_state()
 
-    async def async_set_state(self, **fields: Any) -> SetStateResult:
-        """Send an absolute state (winix.set_state): forced, under the device lock, no state write."""
+    async def async_set_state(
+        self, cmd: str | None = None, **fields: Any
+    ) -> SetStateResult:
+        """Send an absolute state (winix.set_state): forced, under the device lock, no state write.
+
+        cmd: the service call's context id (traced as the command's id).
+        """
         return await self._async_command(
-            lambda: self.device_wrapper.async_set_state(**fields)
+            lambda: self.device_wrapper.async_set_state(**fields), cmd=cmd
         )

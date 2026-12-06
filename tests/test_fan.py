@@ -147,15 +147,30 @@ def test_device_availability(hass: HomeAssistant) -> None:
 
 
 def test_device_attributes(hass: HomeAssistant) -> None:
-    """The airflow attribute is always present: None before the first poll, else the reported airflow."""
+    """airflow, state_source and reports_since_command are always present (None at first).
+
+    No reported_at: it would add a recorder row at every new report (it's in diagnostics).
+    """
     device_wrapper = Mock()
     device_wrapper.get_state = Mock(return_value=None)
+    device_wrapper.state_source = None
+    device_wrapper.reports_since_command = None
 
     device = WinixPurifier(device_wrapper, Mock())
-    assert device.extra_state_attributes == {ATTR_AIRFLOW: None}
+    assert device.extra_state_attributes == {
+        ATTR_AIRFLOW: None,
+        "state_source": None,
+        "reports_since_command": None,
+    }
 
     device_wrapper.get_state = Mock(return_value={ATTR_AIRFLOW: AIRFLOW_SLEEP})
-    assert device.extra_state_attributes == {ATTR_AIRFLOW: AIRFLOW_SLEEP}
+    device_wrapper.state_source = "poll"
+    device_wrapper.reports_since_command = 2
+    assert device.extra_state_attributes == {
+        ATTR_AIRFLOW: AIRFLOW_SLEEP,
+        "state_source": "poll",
+        "reports_since_command": 2,
+    }
 
 
 @pytest.mark.parametrize("value", [(True), (False)])

@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .const import LOGGER, WINIX_DOMAIN
+from .trace import EVENT_TYPE as TRACE_EVENT_TYPE
 from .device_wrapper import WinixDeviceWrapper, async_run_exclusive
 from .helpers import Helpers
 from .model import ModelsInfo
@@ -53,9 +54,22 @@ class WinixEntity(CoordinatorEntity):
         """Return True if the device is connected and its polls work (debounced in the wrapper)."""
         return self.device_wrapper.is_available
 
-    async def _async_command[T](self, func: Callable[[], Awaitable[T]]) -> T:
-        """Run a command sequence under the device's lock, to its end (see async_run_exclusive)."""
-        return await async_run_exclusive(self.device_wrapper.command_lock, func)
+    async def _async_command[T](
+        self, func: Callable[[], Awaitable[T]], cmd: str | None = None
+    ) -> T:
+        """Run a command sequence under the device's lock, to its end (see async_run_exclusive).
+
+        Its cloud requests are traced under cmd, by default the context id of the service call
+        that started it (Home Assistant sets the entity's context before calling the action).
+        """
+        if cmd is None and self._context is not None:
+            cmd = self._context.id
+        return await async_run_exclusive(
+            self.device_wrapper.command_lock,
+            func,
+            trace=self.device_wrapper.trace,
+            cmd=cmd,
+        )
 
     def _async_write_state_and_schedule_refresh(self) -> None:
         """Write optimistic state and schedule a delayed coordinator refresh."""
@@ -177,11 +191,24 @@ class WinixManager(DataUpdateCoordinator):
                     )
                     raise
 
+                wrapper.trace.on_window_closed = self._fire_trace_event
                 self._device_wrappers.append(wrapper)
 
             LOGGER.info("%d devices found", len(self._device_wrappers))
         else:
             LOGGER.info("No devices found")
+
+    def flush_traces(self, closed_by: str) -> None:
+        """Close every device's open command window now and fire its event (unload, stop)."""
+        for wrapper in self._device_wrappers:
+            try:
+                wrapper.trace.close_now(closed_by)
+            except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+                LOGGER.debug("Command trace flush failed", exc_info=True)
+
+    def _fire_trace_event(self, data: dict) -> None:
+        """Fire one winix_command_trace event for a finished command window."""
+        self.hass.bus.async_fire(TRACE_EVENT_TYPE, data)
 
     def get_device_wrappers(self) -> list[WinixDeviceWrapper]:
         """Return the device wrapper objects."""
