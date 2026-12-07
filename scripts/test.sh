@@ -4,5 +4,6 @@
 set -e
 cd "$(dirname "$0")/.."
 scripts/check-paths.sh
+scripts/check-private.sh --all
 docker build -q -t winix-test:py314 -f Dockerfile.test . >/dev/null
 exec docker run --rm -v "$PWD":/src winix-test:py314 python -m pytest -q -p no:cacheprovider "$@"

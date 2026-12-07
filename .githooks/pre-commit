@@ -1,0 +1,3 @@
+#!/bin/bash
+# Blocks a commit that adds personal data (scripts/check-private.sh). Enabled by: git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/check-private.sh" --staged

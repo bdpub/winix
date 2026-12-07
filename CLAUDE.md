@@ -13,7 +13,9 @@ the switch to Manual and the speed (from Auto/Sleep), verify the speed at the fi
 stale reports (made before the last request) don't overwrite an optimistic state, fresh reports counted from the last
 request's start (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
 Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
-data. The C909 is cloud-only: Home Assistant polls Winix's cloud about every 5 min, and right after a command it can
+data.
+Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once per clone: `git config core.hooksPath .githooks`) and `scripts/check-private.sh --all` in the tests; the denylist lives only in the private home-assistant repo. Never commit or push with `--no-verify`.
+The C909 is cloud-only: Home Assistant polls Winix's cloud about every 5 min, and right after a command it can
 briefly report the old state.
 
 ## Design principles
