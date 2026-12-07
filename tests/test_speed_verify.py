@@ -1,6 +1,6 @@
 """beta.3 tests (issue #30): wait for the switch to Manual before a speed, verify the speed at the
 first fresh report and resend it once, keep the optimistic state over stale reports, and count fresh
-reports from the last request's start. Replays use the real timings of 2026-12-06/07."""
+reports from the last request's start. Replays use the real timings of/07."""
 
 import asyncio
 from datetime import datetime, timedelta
@@ -27,8 +27,8 @@ from .fake_cloud import (  # noqa: TID251
     wait_until,
 )
 
-DEV = "dev_andrew"
-FAN = "fan.winix_andrew_s_room"
+DEV = "dev_room_b"
+FAN = "fan.winix_room_b"
 DARK_AUTO = {"A02": "1", "A03": "01", "A04": "06", "A05": "02", "A07": "0", "S14": "1"}
 
 
@@ -45,7 +45,7 @@ def no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def cloud() -> FakeWinixCloud:
-    """Andrew's Room in Winix's dark-room Auto (sleep airflow)."""
+    """Room B in Winix's dark-room Auto (sleep airflow)."""
     fake = FakeWinixCloud()
     fake.add_device(DEV, A21="1257", **DARK_AUTO)
     return fake
@@ -56,7 +56,7 @@ async def setup(hass, cloud, freezer, at: str, created: str):
     freezer.move_to(at)
     cloud.creation_time[DEV] = ms(created)
     entry = await setup_with_cloud(
-        hass, cloud, [purifier_stub(DEV, "Andrew's Room", "aa0000000003")]
+        hass, cloud, [purifier_stub(DEV, "Room B", "aa0000000003")]
     )
     cloud.requests.clear()
     return entry
@@ -258,7 +258,7 @@ async def test_wait_uses_the_constant(
     """The wait is MODE_SWITCH_WAIT_S (real clock, a short value)."""
     monkeypatch.setattr(dw, "MODE_SWITCH_WAIT_S", 0.05)
     entry = await setup_with_cloud(
-        hass, cloud, [purifier_stub(DEV, "Andrew's Room", "aa0000000003")]
+        hass, cloud, [purifier_stub(DEV, "Room B", "aa0000000003")]
     )
     await set_percentage(hass, 50)
     first, second = requests(entry)[-2:]
@@ -311,7 +311,7 @@ async def test_unit_model_wait_fixes_the_drop(
 async def test_replay_2220_stale_poll_then_resend(
     hass: HomeAssistant, cloud, freezer, enable_custom_integrations
 ) -> None:
-    """Andrew's Room 2026-12-06 22:20:53 (PST), beta.2 timing: mode .578 (256 ms), speed .835
+    """Room B 22:20:53, beta.2 timing: mode .578 (256 ms), speed .835
     (309 ms). Poll 54.221 returns the 22:19:15 report: kept optimistic. Poll 22:21:25 returns the
     22:20:54.085 report, Manual · Low: the speed is resent once, then confirmed."""
     entry = await setup(
@@ -388,7 +388,7 @@ async def test_replay_2220_stale_poll_then_resend(
 async def test_replay_0613_resend_once_never_loops(
     hass: HomeAssistant, cloud, freezer, enable_custom_integrations
 ) -> None:
-    """Andrew's Room 2026-12-07 06:13:55 (PST): mode .288 (211 ms), speed .499 (246 ms); the
+    """Room B 06:13:55: mode .288 (211 ms), speed .499 (246 ms); the
     first poll (06:14:17.594) has the 06:13:55.763 report, Manual · Low: one resend of High. If
     Low is reported again, nothing more is sent."""
     entry = await setup(
@@ -442,7 +442,7 @@ async def test_replay_0613_resend_once_never_loops(
 async def test_replay_success_no_resend(
     hass: HomeAssistant, cloud, freezer, enable_custom_integrations
 ) -> None:
-    """Andrew's Room 2026-12-07 07:24:58 (PST): the first report (59.250) shows Medium."""
+    """Room B 07:24:58: the first report (59.250) shows Medium."""
     entry = await setup(
         hass,
         cloud,

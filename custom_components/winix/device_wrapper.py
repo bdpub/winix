@@ -67,13 +67,13 @@ UNAVAILABLE_AFTER_FAILED_POLLS = 3
 STATE_SOURCE_POLL = "poll"
 STATE_SOURCE_OPTIMISTIC = "optimistic"
 
-# bd.6-beta.3, from the command traces of 2026-12-06/07 (issue #30): a speed command that reaches
+# bd.6-beta.3, from the command traces of/07 (issue #30): a speed command that reaches
 # the purifier while it is still switching from Auto (or Sleep) to Manual is dropped. In both
-# failures (Andrew's Room 22:20:53 Medium, 06:13:55 High, from Winix's dark-room Auto) the speed
+# failures (Room B 22:20:53 Medium, 06:13:55 High, from Winix's dark-room Auto) the speed
 # request followed the mode request by 0.21-0.26 s; the unit's first report, made ~0.5 s after the
 # mode request while the speed request was in flight, said Manual · Low, and no later report
 # changed it, although the cloud accepted the speed (S100). In the successes (Bedroom 20:21:53,
-# 05:31:58; Andrew's Room 07:24:58) the first report came after the speed request and showed the
+# 05:31:58; Room B 07:24:58) the first report came after the speed request and showed the
 # speed; from Manual the same command works (22:30). So after a switch to Manual (or a power-on),
 # wait this long before sending the speed. Not added when the purifier is already on in Manual.
 # A mitigation, not a proof: Bedroom 20:21:53 succeeded with the same 0.25 s gap, and there were
@@ -90,7 +90,7 @@ MODE_SWITCH_WAIT_S = 2.0
 VERIFY_WINDOW_S = 60
 
 # A report made before the device's last command request doesn't overwrite an optimistic state
-# (2026-12-06 22:20:54.221: a poll returned a report from 22:19:15 and showed the pre-command
+# (22:20:54.221: a poll returned a report from 22:19:15 and showed the pre-command
 # state). Only after a successful command (a failed one shows the polled state at once), and at
 # most this long after the request; the purifier reports at least every ~3-4 min.
 STALE_HOLD_MAX_MS = 5 * 60 * 1000
