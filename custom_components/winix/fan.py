@@ -52,6 +52,7 @@ from .device_wrapper import (
 from .manager import WinixEntity, WinixManager
 
 ATTR_REPORTS_SINCE_COMMAND = "reports_since_command"
+ATTR_INTEGRATION_VERSION = "integration_version"
 ATTR_STATE_SOURCE = "state_source"
 ATTR_ON = "on"
 ATTR_MODE = "mode"
@@ -255,13 +256,15 @@ class WinixPurifier(WinixEntity, FanEntity):
         after the last command request (0, 1, 2 = two or more; None before the first command), so a
         stale report can be told from a fresh one. Both change only around commands (a few recorder
         rows per command); the report time itself (creationTime) is in diagnostics and the command
-        trace, not here: it would add a row at every new report.
+        trace, not here: it would add a row at every new report. integration_version: this
+        integration's running version (constant while loaded, so no extra rows).
         """
         state = self.device_wrapper.get_state()
         return {
             ATTR_AIRFLOW: state.get(ATTR_AIRFLOW) if state else None,
             ATTR_STATE_SOURCE: self.device_wrapper.state_source,
             ATTR_REPORTS_SINCE_COMMAND: self.device_wrapper.reports_since_command,
+            ATTR_INTEGRATION_VERSION: self.coordinator.integration_version,
         }
 
     @property

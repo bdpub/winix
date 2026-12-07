@@ -109,6 +109,8 @@ class WinixManager(DataUpdateCoordinator):
         self._client = client
         self._polled_once = False
         self.models: ModelsInfo = ModelsInfo()
+        # This integration's running version (manifest), set at setup; constant while loaded.
+        self.integration_version: str | None = None
 
         super().__init__(
             hass,
@@ -192,6 +194,7 @@ class WinixManager(DataUpdateCoordinator):
                     raise
 
                 wrapper.trace.on_window_closed = self._fire_trace_event
+                wrapper.trace.version = self.integration_version
                 self._device_wrappers.append(wrapper)
 
             LOGGER.info("%d devices found", len(self._device_wrappers))

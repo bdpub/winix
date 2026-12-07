@@ -3,6 +3,7 @@ and the fan's state_source / reports_since_command attributes."""
 
 from datetime import timedelta
 import json
+from pathlib import Path
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -26,6 +27,11 @@ LIVING = "dev_living"
 BED = "dev_bed"
 FAN_LIVING = "fan.winix_living_room"
 IDENTITY = "identity"  # the identity id setup_with_cloud hands the driver (part of control URLs)
+
+# The running version, from the integration's manifest
+VERSION = json.loads(
+    (Path(__file__).parent.parent / "custom_components/winix/manifest.json").read_text()
+)["version"]
 
 START = "2026-12-06T08:11:04.155+00:00"
 START_MS = 1796544664155
@@ -237,6 +243,7 @@ async def test_event_fires_once_per_window(
     assert data["device"] == "Living Room"
     assert data["cmds"] == [first.id, second.id]
     assert data["closed_by"] == "window"
+    assert data["v"] == VERSION
     assert data["start"] == START_MS
     assert data["dropped"] == 0
     # The state before: Auto at sleep airflow, from the setup poll
@@ -343,6 +350,7 @@ async def test_diagnostics_shows_the_ring(
 
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
 
+    assert diagnostics["v"] == VERSION
     device = next(d for d in diagnostics["devices"] if d["device"] == "Living Room")
     assert device["entity_id"] == FAN_LIVING
     assert device["polls_ok"] == 2  # setup + 1
@@ -569,3 +577,19 @@ async def test_event_fired_outside_the_device_lock(
     await set_percentage(hass, 100, Context())
 
     assert locked_when_fired == [False]
+
+
+async def test_integration_version_attribute_is_constant(
+    hass: HomeAssistant, cloud: FakeWinixCloud, entry, freezer: FrozenDateTimeFactory
+) -> None:
+    """integration_version: the manifest's version on every fan state, unchanged by commands and polls."""
+    assert hass.states.get(FAN_LIVING).attributes["integration_version"] == VERSION
+
+    await set_percentage(hass, 75, Context())
+    freezer.tick(timedelta(seconds=30))
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(FAN_LIVING).attributes["integration_version"] == VERSION
+    assert (
+        hass.states.get("fan.winix_bedroom").attributes["integration_version"]
+        == VERSION
+    )

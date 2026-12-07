@@ -27,6 +27,7 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.loader import async_get_integration
 
 from .const import (
     FAN_SERVICES,
@@ -106,6 +107,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
     client = aiohttp_client.async_get_clientsession(hass)
 
     manager = WinixManager(hass, entry, auth_response, DEFAULT_SCAN_INTERVAL, client)
+    # The running version, read once from the loaded manifest: on the fans and in the traces.
+    integration = await async_get_integration(hass, WINIX_DOMAIN)
+    manager.integration_version = (
+        str(integration.version) if integration.version else None
+    )
     new_auth_response = await async_prepare_devices(
         hass, manager, user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
     )

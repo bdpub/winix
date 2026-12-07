@@ -30,4 +30,4 @@ async def async_get_config_entry_diagnostics(
                 **wrapper.trace.as_diagnostics(),
             }
         )
-    return {"devices": devices}
+    return {"v": manager.integration_version, "devices": devices}

@@ -7,7 +7,8 @@ not optimistic, returns `{ok, steps, error}`), a per-device command lock, 10 s p
 on fan actions (kept on the legacy `winix.plasmawave_*` services), no forced refreshes, debounced per-device
 availability; bd.6: command trace (per-device ring, `winix_command_trace` event per command window, diagnostics) and the
 fan's `state_source` / `reports_since_command` attributes (the report time `reported_at` is in diagnostics only: as an
-attribute it would add a recorder row per report) (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
+attribute it would add a recorder row per report); bd.6-beta.2: a constant `integration_version` fan attribute and `v`
+(the same version, read once from the manifest via `async_get_integration`) in every trace event and in diagnostics (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
 Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
 data. The C909 is cloud-only: Home Assistant polls Winix's cloud about every 5 min, and right after a command it can
 briefly report the old state.

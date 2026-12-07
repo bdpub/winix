@@ -156,11 +156,14 @@ def test_device_attributes(hass: HomeAssistant) -> None:
     device_wrapper.state_source = None
     device_wrapper.reports_since_command = None
 
-    device = WinixPurifier(device_wrapper, Mock())
+    coordinator = Mock()
+    coordinator.integration_version = "2.0.3-bd.6-beta.2"
+    device = WinixPurifier(device_wrapper, coordinator)
     assert device.extra_state_attributes == {
         ATTR_AIRFLOW: None,
         "state_source": None,
         "reports_since_command": None,
+        "integration_version": "2.0.3-bd.6-beta.2",
     }
 
     device_wrapper.get_state = Mock(return_value={ATTR_AIRFLOW: AIRFLOW_SLEEP})
@@ -170,6 +173,7 @@ def test_device_attributes(hass: HomeAssistant) -> None:
         ATTR_AIRFLOW: AIRFLOW_SLEEP,
         "state_source": "poll",
         "reports_since_command": 2,
+        "integration_version": "2.0.3-bd.6-beta.2",
     }
 
 

@@ -126,6 +126,7 @@ class CommandTrace:
         # time.time looked up at call time (tests freeze it)
         self._clock = clock or (lambda: time.time())
         self.device = device
+        self.version: str | None = None  # the integration's version, in every event
         self.entity_id: str | None = None
         self.on_window_closed: Callable[[Record], None] | None = None
 
@@ -323,6 +324,7 @@ class CommandTrace:
         """Return the event for a closed window, cut to EVENT_MAX_BYTES (middle polls first)."""
         records = list(window["records"])
         data: Record = {
+            "v": self.version,
             "entity_id": self.entity_id,
             "device": self.device,
             "cmds": window["cmds"],
