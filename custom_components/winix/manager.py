@@ -64,11 +64,13 @@ class WinixEntity(CoordinatorEntity):
         """
         if cmd is None and self._context is not None:
             cmd = self._context.id
+        wrapper = self.device_wrapper
         return await async_run_exclusive(
-            self.device_wrapper.command_lock,
+            wrapper.command_lock,
             func,
-            trace=self.device_wrapper.trace,
+            trace=wrapper.trace,
             cmd=cmd,
+            on_start=lambda: wrapper.command_started(cmd),
         )
 
     def _async_write_state_and_schedule_refresh(self) -> None:

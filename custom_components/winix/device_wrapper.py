@@ -1,9 +1,10 @@
 """Winix device wrapper."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 import aiohttp
@@ -54,7 +55,7 @@ from .driver import (
 )
 from .model import ModelsInfo
 from .stub import MyWinixDeviceStub
-from .trace import CommandTrace, iso_ms
+from .trace import CommandTrace, iso_ms, parse_ms
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,8 +67,60 @@ UNAVAILABLE_AFTER_FAILED_POLLS = 3
 STATE_SOURCE_POLL = "poll"
 STATE_SOURCE_OPTIMISTIC = "optimistic"
 
+# bd.6-beta.3, from the command traces of 2026-12-06/07 (issue #30): a speed command that reaches
+# the purifier while it is still switching from Auto (or Sleep) to Manual is dropped. In both
+# failures (Andrew's Room 22:20:53 Medium, 06:13:55 High, from Winix's dark-room Auto) the speed
+# request followed the mode request by 0.21-0.26 s; the unit's first report, made ~0.5 s after the
+# mode request while the speed request was in flight, said Manual · Low, and no later report
+# changed it, although the cloud accepted the speed (S100). In the successes (Bedroom 20:21:53,
+# 05:31:58; Andrew's Room 07:24:58) the first report came after the speed request and showed the
+# speed; from Manual the same command works (22:30). So after a switch to Manual (or a power-on),
+# wait this long before sending the speed. Not added when the purifier is already on in Manual.
+# A mitigation, not a proof: Bedroom 20:21:53 succeeded with the same 0.25 s gap, and there were
+# five commands in all. The guarantee is the verify-and-resend below; judge the wait by the
+# "verify" outcomes of the first nights.
+MODE_SWITCH_WAIT_S = 2.0
+
+# After a speed command, the first fresh report (made after the last request started) is checked
+# once: Manual at another speed -> the speed (A04) is resent once (repeated A04 is harmless on this
+# unit). Only a fresh report that reaches Home Assistant within this time after the last request
+# started is checked; then the verify disarms ("expired"): a later report is Air control's to
+# judge, so the two layers never both resend. With 30 s polling and the cloud's 1.5-32 s report
+# delay (2026-12-06/07 traces), the first fresh report normally arrives within it.
+VERIFY_WINDOW_S = 60
+
+# A report made before the device's last command request doesn't overwrite an optimistic state
+# (2026-12-06 22:20:54.221: a poll returned a report from 22:19:15 and showed the pre-command
+# state). Only after a successful command (a failed one shows the polled state at once), and at
+# most this long after the request; the purifier reports at least every ~3-4 min.
+STALE_HOLD_MAX_MS = 5 * 60 * 1000
+
+WAIT_STEP = "wait"
+
+# Power, mode and airflow: a request for one of them cancels a pending speed verify
+_STATE_ATTRS = ("A02", "A03", "A04")
+
 SET_STATE_MODES = ("auto", "manual", "sleep")
 SET_STATE_AIRFLOWS = ("low", "medium", "high", "turbo", "sleep")
+
+
+@dataclass(frozen=True)
+class _SpeedVerify:
+    """A speed command to check at the first fresh report (and resend once)."""
+
+    cmd: str | None  # the command's context id
+    speed: str  # airflow name, e.g. "medium"
+    code: str  # its A04 value, e.g. "02"
+    since: int  # the last request's start (epoch ms)
+
+
+async def _wait_for_mode_switch() -> None:
+    """Give the purifier time to finish switching to Manual before a speed command."""
+    await asyncio.sleep(MODE_SWITCH_WAIT_S)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 @dataclass(frozen=True)
@@ -94,6 +147,8 @@ async def async_run_exclusive[T](
     func: Callable[[], Awaitable[T]],
     trace: CommandTrace | None = None,
     cmd: str | None = None,
+    on_start: Callable[[], None] | None = None,
+    resend: bool = False,
 ) -> T:
     """Run one command sequence on a device while holding the device's lock.
 
@@ -106,12 +161,16 @@ async def async_run_exclusive[T](
     so each cloud request in the sequence is recorded under it. The trace can never fail or delay
     the command: every trace call is guarded, and a finished window's event is handed over outside
     the lock (before it, and after it for a window that closed during the sequence).
+    on_start: called under the lock as the sequence starts (guarded too); resend: the sequence is
+    the integration's own resend of a speed.
     """
     if trace is not None:
         _trace_guarded(trace.close_expired)
     async with lock:
+        if on_start is not None:
+            _trace_guarded(on_start)
         if trace is not None:
-            _trace_guarded(trace.command_started, cmd)
+            _trace_guarded(trace.command_started, cmd, resend)
         task = asyncio.get_running_loop().create_task(func())
         caller_cancelled = False
         while not task.done():
@@ -228,7 +287,147 @@ class WinixDeviceWrapper:
             self._driver.trace_context_keys,
             device=device_stub.alias,
         )
-        self._driver.on_request = self.trace.request
+        self._driver.on_request = self._on_request
+
+        # Verify-and-resend of speed commands (see VERIFY_WINDOW_S) and stale-report handling
+        self._last_request_t0: int | None = None
+        self._last_request_ok = False
+        self._resending = False
+        self._current_cmd: str | None = None
+        self._verify: _SpeedVerify | None = None
+        self._resend: _SpeedVerify | None = None
+        self._tasks: set[asyncio.Task] = set()
+
+    def _on_request(self, **record: Any) -> None:
+        """Note each control request's start and result, and record it in the command trace.
+
+        A power, mode or airflow request (other than the resend itself) cancels a pending speed
+        verify or resend, from any call: a later Sleep, Auto, off or other speed decides, and a
+        speed is never resent over it. PlasmaWave-only requests keep it.
+        """
+        self._last_request_t0 = record.get("t0")
+        self._last_request_ok = record.get("result") == "ok"
+        if record.get("attr") in _STATE_ATTRS and not self._resending:
+            if self._verify is not None:
+                self._verify_outcome(self._verify, "superseded")
+                self._verify = None
+            if self._resend is not None:
+                self._verify_outcome(self._resend, "superseded")
+                self._resend = None
+        _trace_guarded(lambda: self.trace.request(**record))
+
+    def command_started(self, cmd: str | None) -> None:
+        """A command sequence starts (under the device lock), from the call with context id cmd.
+
+        A command from another call drops a pending speed verify or resend: the newer command
+        decides.
+        """
+        if self._verify is not None and self._verify.cmd != cmd:
+            self._verify_outcome(self._verify, "superseded")
+            self._verify = None
+        if self._resend is not None and self._resend.cmd != cmd:
+            self._verify_outcome(self._resend, "superseded")
+            self._resend = None
+        self._current_cmd = cmd
+
+    def _verify_outcome(
+        self, verify: _SpeedVerify, outcome: str, reported: str | None = None
+    ) -> None:
+        """Record how a speed verify ended in the command trace.
+
+        confirmed: the first fresh report showed the speed; resent / resend_failed: it showed
+        Manual at another speed and the speed was sent once more; other: it showed something else
+        (Auto, off: not the fork's to fix); expired: no fresh report within VERIFY_WINDOW_S;
+        superseded: a newer command came first.
+        """
+        _trace_guarded(
+            lambda: self.trace.verify(verify.cmd, outcome, verify.speed, reported)
+        )
+
+    def _expect_speed(self, speed: str) -> None:
+        """Check the speed just sent at the first fresh report (purifiers)."""
+        code = (self._driver.state_keys or {}).get(ATTR_AIRFLOW, {}).get(speed)
+        if code is None or self._last_request_t0 is None:
+            return
+        if self._verify is not None:
+            self._verify_outcome(self._verify, "superseded")
+        self._verify = _SpeedVerify(
+            self._current_cmd, speed, code, self._last_request_t0
+        )
+
+    def _check_speed(self, raw: Mapping[str, Any], creation: int | None) -> None:
+        """At the first fresh report after a speed command: resend the speed once if it's wrong."""
+        verify = self._verify
+        if verify is None or self._expire_verify():
+            return
+        if creation is None or creation <= verify.since:
+            return  # not fresh yet
+        self._verify = None  # checked once, whatever it shows
+        reported = raw.get("A04")
+        if raw.get("A02") == "1" and raw.get("A03") == "02" and reported == verify.code:
+            self._verify_outcome(verify, "confirmed", reported)
+        elif (
+            raw.get("A02") != "1"
+            or raw.get("A03") != "02"
+            or reported == self._sleep_code()
+        ):
+            # Auto, off or Sleep: not the fork's to fix, never a speed resent over it
+            self._verify_outcome(verify, "other", reported)
+        else:  # on, Manual, another speed
+            self._logger.info(
+                "%s: reported Manual airflow %s after a %s command; resending the speed once",
+                self._alias,
+                raw.get("A04"),
+                verify.speed,
+            )
+            self._resend = verify
+            task = asyncio.get_running_loop().create_task(
+                self._async_resend(verify, reported)
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    def _sleep_code(self) -> str | None:
+        """Return the sleep airflow's code (A04)."""
+        return (self._driver.state_keys or {}).get(ATTR_AIRFLOW, {}).get(AIRFLOW_SLEEP)
+
+    def _expire_verify(self) -> bool:
+        """Disarm a verify whose window passed without a fresh report; True if it did."""
+        verify = self._verify
+        if verify is None or _now_ms() - verify.since <= VERIFY_WINDOW_S * 1000:
+            return False
+        self._verify = None
+        self._verify_outcome(verify, "expired")
+        return True
+
+    async def _async_resend(self, verify: _SpeedVerify, reported: str | None) -> None:
+        """Resend a speed once, under the device lock (unless a newer command dropped it)."""
+
+        async def _send() -> None:
+            if self._resend is not verify:
+                return  # a newer command (recorded as superseded)
+            self._logger.debug("%s => resend speed=%s", self._alias, verify.speed)
+            self._resending = True
+            try:
+                await getattr(self._driver, verify.speed)()
+            except Exception:
+                self._verify_outcome(verify, "resend_failed", reported)
+                raise
+            finally:
+                # Cleared only after the request: until then reports_since_command reads 0
+                self._resending = False
+                self._resend = None
+            self._verify_outcome(verify, "resent", reported)
+
+        try:
+            await async_run_exclusive(
+                self.command_lock, _send, trace=self.trace, cmd=verify.cmd, resend=True
+            )
+        except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
+            self._logger.warning("%s: speed resend failed: %s", self._alias, err)
+        finally:
+            if self._resend is verify:
+                self._resend = None
 
     async def async_initialize(self, token: str, uuid: str, models: ModelsInfo) -> None:
         """Fetch product-type-specific initialization data."""
@@ -258,14 +457,45 @@ class WinixDeviceWrapper:
             state, raw_state, connected = await self._driver.get_states()
         except Exception as err:
             self._failed_polls += 1
-            _trace_guarded(lambda: self.trace.poll_failed(_error_code(err)))
+            code = _error_code(err)
+            _trace_guarded(self.trace.poll_failed, code)
+            self._expire_verify()
             raise
         self._failed_polls = 0
-        self._state, self._raw_state, self._connected = state, raw_state, connected
-        _trace_guarded(
-            lambda: self.trace.poll(raw_state, self._driver.last_report, connected)
+
+        report = getattr(self._driver, "last_report", None)
+        creation = (
+            parse_ms(report.get("creationTime"))
+            if isinstance(report, Mapping)
+            else None
         )
+        stale = (
+            creation is not None
+            and self._last_request_t0 is not None
+            and creation < self._last_request_t0
+        )
+        _trace_guarded(
+            lambda: self.trace.poll(raw_state, report or {}, connected, stale)
+        )
+        self._expire_verify()  # past VERIFY_WINDOW_S: a later report is not the fork's to check
+        if (
+            stale
+            and self._state_source == STATE_SOURCE_OPTIMISTIC
+            and self._last_request_ok  # a failed command's optimistic state isn't kept
+            and _now_ms() - self._last_request_t0 < STALE_HOLD_MAX_MS
+        ):
+            # A report from before the command: keep showing what was requested
+            self._connected = connected
+            self._logger.debug(
+                "%s: kept the optimistic state over a report from before the command",
+                self._alias,
+            )
+            return
+
+        self._state, self._raw_state, self._connected = state, raw_state, connected
         self._state_source = STATE_SOURCE_POLL
+        if self.is_air_purifier and not stale:
+            self._check_speed(raw_state, creation)
 
         self._update_common_flags()
         if self.is_air_purifier:
@@ -361,6 +591,8 @@ class WinixDeviceWrapper:
     @property
     def reports_since_command(self) -> int | None:
         """Return the polled reports made after the last command request (0-2; None before one)."""
+        if self._resend is not None:
+            return 0  # a resend of the speed is on its way: wait for reports after it
         try:
             value = self.trace.reports_since_command
         except Exception:  # noqa: BLE001 # pylint: disable=broad-except
@@ -628,7 +860,8 @@ class WinixDeviceWrapper:
     ) -> list[tuple[str, Callable[[], Awaitable[None]]]]:
         """Return the cloud requests for a set_state, in order: power, mode, airflow, PlasmaWave.
 
-        Fields not given are not sent. A mode or airflow implies power on, sent only when the purifier
+        A WAIT_STEP (no cloud request) follows a switch to Manual from Auto or Sleep when a speed
+        follows (MODE_SWITCH_WAIT_S). Fields not given are not sent. A mode or airflow implies power on, sent only when the purifier
         isn't known to be on (a power-on command turns PlasmaWave on on the C909; an explicit `on: true`
         is always sent). An airflow without a mode implies Manual. Combinations are validated by the
         caller (service schema).
@@ -643,15 +876,26 @@ class WinixDeviceWrapper:
         ):
             steps.append(("power=on", driver.turn_on))
 
+        # Switching from Auto or Sleep (or an unknown state) to Manual, or powering on, before a
+        # speed: wait for it
+        switching = (
+            not self._manual
+            or self._sleep
+            or bool(steps and steps[-1][0] == "power=on")
+        )
         if mode == "sleep" or (mode in (None, "manual") and airflow == AIRFLOW_SLEEP):
             if mode == "manual":
                 steps.append(("mode=manual", driver.manual))
+                if switching:
+                    steps.append((WAIT_STEP, _wait_for_mode_switch))
             steps.append(("airflow=sleep", driver.sleep))
         elif mode == "auto":
             steps.append(("mode=auto", driver.auto))
         elif mode == "manual" or airflow is not None:
             steps.append(("mode=manual", driver.manual))
             if airflow is not None:
+                if switching:
+                    steps.append((WAIT_STEP, _wait_for_mode_switch))
                 steps.append((f"airflow={airflow}", getattr(driver, airflow)))
 
         if plasmawave is not None:
@@ -677,20 +921,34 @@ class WinixDeviceWrapper:
         and reports how many requests succeeded. Run it under command_lock.
         """
         plan = self._plan_set_state(on, mode, airflow, plasmawave)
+        planned = sum(1 for name, _ in plan if name != WAIT_STEP)
         done = 0
+        speed_sent = False
         for name, send in plan:
             self._logger.debug("%s => set_state %s", self._alias, name)
+            if name == WAIT_STEP:
+                await send()
+                continue
             try:
                 await send()
             except WinixCommandError as err:
-                return SetStateResult(len(plan), done, err.code, str(err))
+                if speed_sent:
+                    self._expect_speed(airflow)
+                return SetStateResult(planned, done, err.code, str(err))
             except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
                 self._logger.warning(
                     "%s => set_state %s failed: %s", self._alias, name, err
                 )
-                return SetStateResult(len(plan), done, "unknown", str(err))
+                if speed_sent:
+                    self._expect_speed(airflow)
+                return SetStateResult(planned, done, "unknown", str(err))
             done += 1
-        return SetStateResult(len(plan), done)
+            speed_sent = speed_sent or (
+                name.startswith("airflow=") and name != "airflow=sleep"
+            )
+        if speed_sent:
+            self._expect_speed(airflow)
+        return SetStateResult(planned, done)
 
     @property
     def is_child_lock_on(self) -> bool | None:
@@ -756,9 +1014,19 @@ class WinixDeviceWrapper:
         """Set the device fan speed."""
 
         if self.is_air_purifier:
-            # Setting speed requires the fan to be on and in manual mode
+            # Setting speed requires the fan to be on and in manual mode; from Auto or Sleep the
+            # purifier needs time to switch before it takes a speed (MODE_SWITCH_WAIT_S)
+            switching = (
+                not self._manual
+                or self._sleep
+                or not (
+                    self._on and self._state.get(ATTR_POWER) == ON_VALUE
+                )  # power-on sent
+            )
             await self.async_ensure_on()
             await self.async_set_mode(MODE_MANUAL)
+            if switching:
+                await _wait_for_mode_switch()
 
             # After set_mode, which clears the airflow it can't know: the optimistic state is
             # Manual at the requested speed.
@@ -768,6 +1036,7 @@ class WinixDeviceWrapper:
 
             self._logger.debug("%s => set speed=%s", self._alias, speed)
             await getattr(self._driver, speed)()
+            self._expect_speed(speed)
         elif self.is_dehumidifier:
             if self._state.get(ATTR_AIRFLOW) == speed:
                 return

@@ -8,8 +8,10 @@ Per device, in memory only (no disk writes):
   Home Assistant stops. A closed window (the poll before it, its requests and its polls) is handed
   to on_window_closed, which fires the winix_command_trace event. Closing only queues the window;
   flush() builds and hands it over, and is never called under the device's command lock.
-- reports_since_command: how many polled reports with a new creationTime came after the end of the
-  device's last command request (capped at REPORTS_CAP; None before the first command).
+- reports_since_command: how many polled reports with a new creationTime came after the start of
+  the device's last command request (capped at REPORTS_CAP; None before the first command). From
+  the start, not the end: the purifier often reports before the cloud's HTTP reply returns
+  (first fresh reports were made 0.1 s before to 0.2 s after the reply, 2026-12-06/07 traces).
 
 The trace id is the Home Assistant context id of the service call that sent the command (a ULID,
 which carries its own millisecond timestamp). Nothing secret is recorded: no tokens, account or
@@ -39,8 +41,8 @@ EVENT_MAX_BYTES = (
 EVENT_TYPE = "winix_command_trace"
 MSG_MAX = 60  # longest resultMessage kept from a control response
 REPORTS_CAP = 2
-# A report counts as "since the command" if its creationTime is later than the end of the last
-# request minus this margin. The purifier's clock isn't Home Assistant's: check the skew in the
+# A report counts as "since the command" if its creationTime is later than the start of the last
+# request minus this margin (the 2026-12-06/07 traces showed no clock skew: no negative age_ms). The purifier's clock isn't Home Assistant's: check the skew in the
 # first traces (age_ms below zero shows it) before allowing a margin.
 REPORT_MARGIN_MS = 0
 
@@ -86,8 +88,9 @@ def _drop_index(records: list[Record]) -> int:
     middle: list[int] = []
     since_request: int | None = None
     for index, record in enumerate(records):
-        if record["type"] == "req":
-            since_request = 0
+        if record["type"] != "poll":  # requests and verify outcomes are kept
+            if record["type"] == "req":
+                since_request = 0
             continue
         if since_request is not None:
             since_request += 1
@@ -103,6 +106,9 @@ def _drop_index(records: list[Record]) -> int:
             return candidates[-1]
     if last is not None:
         return last
+    for index, record in enumerate(records):
+        if record["type"] == "req":
+            return index
     return 0
 
 
@@ -141,7 +147,8 @@ class CommandTrace:
 
         self._cmd: str | None = None
         self._seq = 0  # per device, never reset: (cmd, seq) and seq alone are unique
-        self._cmd_end: int | None = None
+        self._cmd_start: int | None = None  # the last request's start (t0)
+        self._resend = False
         self._last_counted: int | None = None
         self._last_poll: Record | None = None
         self._window: Record | None = None
@@ -153,13 +160,18 @@ class CommandTrace:
 
     # --- commands ---------------------------------------------------------------------------
 
-    def command_started(self, cmd: str | None) -> None:
-        """A command sequence starts (under the device lock); cmd is its context id."""
+    def command_started(self, cmd: str | None, resend: bool = False) -> None:
+        """A command sequence starts (under the device lock); cmd is its context id.
+
+        resend: the integration's own verify-and-resend of a speed (records get "resend": 1).
+        """
         self._cmd = cmd
+        self._resend = resend
 
     def command_finished(self) -> None:
         """The command sequence ended."""
         self._cmd = None
+        self._resend = False
 
     def request(
         self,
@@ -186,6 +198,8 @@ class CommandTrace:
             "result": result,
             "http": http,
         }
+        if self._resend:
+            record["resend"] = 1
         if code:
             record["code"] = code
         if (
@@ -210,15 +224,40 @@ class CommandTrace:
         window["last_req"] = max(window["last_req"], t0 + ms)
 
         self.reports_since_command = 0
-        self._cmd_end = t0 + ms
+        self._cmd_start = t0
         self._last_counted = None
+
+    def verify(
+        self, cmd: str | None, outcome: str, speed: str, reported: str | None = None
+    ) -> None:
+        """Record how the check of a speed command ended (see WinixDeviceWrapper)."""
+        record: Record = {
+            "type": "verify",
+            "cmd": cmd,
+            "t": self.now_ms(),
+            "outcome": outcome,
+            "speed": speed,
+        }
+        if reported is not None:
+            record["reported"] = reported
+        self.ring.append(record)
+        if self._window is not None:
+            self._add_to_window(record)
 
     # --- polls ------------------------------------------------------------------------------
 
     def poll(
-        self, raw: Mapping[str, Any], report: Mapping[str, Any], connected: bool
+        self,
+        raw: Mapping[str, Any],
+        report: Mapping[str, Any],
+        connected: bool,
+        stale: bool = False,
     ) -> None:
-        """Record a successful poll: the reported raw attributes and the report's own time."""
+        """Record a successful poll: the reported raw attributes and the report's own time.
+
+        stale: the report was made before the device's last command request (recorded as
+        "stale": true; an optimistic state isn't overwritten by it).
+        """
         now = self.now_ms()
         self._close_if_expired(now)
         self.polls_ok += 1
@@ -234,6 +273,8 @@ class CommandTrace:
         }
         if report.get("rssi") is not None:
             record["rssi"] = report["rssi"]
+        if stale:
+            record["stale"] = True
 
         last = self._last_poll
         if creation is not None:
@@ -271,11 +312,11 @@ class CommandTrace:
 
     def _count_report(self, creation: int) -> None:
         """Count a report made after the last command request (distinct creationTimes, capped)."""
-        if self._cmd_end is None or self.reports_since_command is None:
+        if self._cmd_start is None or self.reports_since_command is None:
             return
         if self.reports_since_command >= REPORTS_CAP:
             return
-        if creation <= self._cmd_end - REPORT_MARGIN_MS:
+        if creation <= self._cmd_start - REPORT_MARGIN_MS:
             return
         if self._last_counted is not None and creation <= self._last_counted:
             return

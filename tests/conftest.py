@@ -17,6 +17,12 @@ from custom_components.winix.stub import MyWinixDeviceStub
 from .common import TEST_DEVICE_ID  # noqa: TID251
 
 
+@pytest.fixture(autouse=True)
+def no_mode_switch_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Don't really wait for a mode switch (2 s) in tests; tests of the wait patch it themselves."""
+    monkeypatch.setattr("custom_components.winix.device_wrapper.MODE_SWITCH_WAIT_S", 0)
+
+
 @pytest.fixture
 async def device_stub() -> MyWinixDeviceStub:
     """Build mocked device stub."""

@@ -250,7 +250,14 @@ async def test_event_fires_once_per_window(
     assert data["before"]["raw"]["A03"] == "01"
     assert data["before"]["raw"]["A04"] == "06"
     kinds = [r["type"] for r in data["records"]]
-    assert kinds == ["req", "req"] + ["poll"] * 4 + ["req", "req"] + ["poll"] * 9
+    assert [k for k in kinds if k != "verify"] == (
+        ["req", "req"] + ["poll"] * 4 + ["req", "req"] + ["poll"] * 9
+    )
+    # no fresh report in 60 s (the fake's report time doesn't move): both checks expired
+    assert [r["outcome"] for r in data["records"] if r["type"] == "verify"] == [
+        "expired",
+        "expired",
+    ]
     assert len(json.dumps(data, separators=(",", ":"))) <= EVENT_MAX_BYTES
 
     # Nothing secret: no identity id (in the control URLs) or Winix device id
@@ -346,6 +353,7 @@ async def test_diagnostics_shows_the_ring(
     context = Context()
     await set_percentage(hass, 75, context)
     freezer.tick(timedelta(seconds=30))
+    cloud.creation_time[LIVING] = START_MS + 1000  # a report made after the command
     await entry.runtime_data.async_refresh()
 
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
@@ -357,9 +365,16 @@ async def test_diagnostics_shows_the_ring(
     assert device["polls_failed"] == 0
     assert device["window"]["cmds"] == [context.id]
     assert device["window"]["closes_after"] == START_MS + 5 * 60 * 1000
-    assert [r["type"] for r in device["ring"]] == ["poll", "req", "req", "poll"]
+    assert [r["type"] for r in device["ring"]] == [
+        "poll",
+        "req",
+        "req",
+        "poll",
+        "verify",
+    ]
+    assert device["ring"][-1]["outcome"] == "confirmed"
     assert device["state_source"] == "poll"
-    assert device["reported_at"] == "2026-12-06T08:10:00.000+00:00"
+    assert device["reported_at"] == "2026-12-06T08:11:05.155+00:00"
     text = json.dumps(diagnostics)
     for secret in (IDENTITY, LIVING, "access_token", "password", "username"):
         assert secret not in text
@@ -397,10 +412,16 @@ async def test_state_source_and_reports_since_command(
         await entry.runtime_data.async_refresh()
         return hass.states.get(FAN_LIVING).attributes
 
-    # A stale report (made before the command) doesn't count
+    # A stale report (made before the command) doesn't count, and doesn't overwrite the
+    # optimistic state (beta.3)
+    cloud.attributes[LIVING]["A03"] = "01"  # what the purifier said before the command
     attributes = await poll(6, START_MS - 1000)
-    assert attributes["state_source"] == "poll"
+    assert attributes["state_source"] == "optimistic"
+    assert attributes["percentage"] == 75
     assert attributes["reports_since_command"] == 0
+    assert living(entry).trace.ring[-1]["stale"] is True
+    cloud.attributes[LIVING]["A03"] = "02"
+    cloud.attributes[LIVING]["A04"] = "03"
     # A fresh one does; the same report polled again doesn't count twice
     assert (await poll(30, START_MS + 6000))["reports_since_command"] == 1
     assert (await poll(30, START_MS + 6000))["reports_since_command"] == 1
@@ -453,7 +474,7 @@ async def test_creation_time_types(
     cloud.creation_time[LIVING] = created
     await entry.runtime_data.async_refresh()
 
-    poll = trace.ring[-1]
+    poll = [r for r in trace.ring if r["type"] == "poll"][-1]
     assert poll["type"] == "poll"
     assert poll["creationTime"] == expected
     assert poll["age_ms"] == (None if expected is None else START_MS + 6000 - expected)
@@ -476,7 +497,6 @@ async def test_broken_trace_never_breaks_commands_or_polls(
     """A trace that raises: the command is still sent whole, and polls still update the state."""
     wrapper = living(entry)
     wrapper.trace = _BrokenTrace()
-    wrapper._driver.on_request = wrapper.trace.request  # noqa: SLF001
 
     await set_percentage(hass, 100, Context())
     assert cloud.controls(LIVING) == [(LIVING, "A03", "02"), (LIVING, "A04", "05")]
@@ -492,6 +512,7 @@ async def test_broken_trace_never_breaks_commands_or_polls(
 
     cloud.attributes[LIVING]["A04"] = "03"
     freezer.tick(timedelta(seconds=30))
+    cloud.creation_time[LIVING] = START_MS + 20000  # made after the commands
     await entry.runtime_data.async_refresh()
     state = hass.states.get(FAN_LIVING)
     assert state.attributes["percentage"] == 75

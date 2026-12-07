@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import re
+import time
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -81,6 +82,14 @@ class FakeWinixCloud:
     # The purifier's own report time (epoch ms) and signal, as in the state response
     creation_time: dict[str, int] = field(default_factory=dict)
     rssi: dict[str, str] = field(default_factory=dict)
+    # Called with each request before it's answered (e.g. to move a frozen clock: request time)
+    before_answer: Callable[[Request], None] | None = None
+    # A purifier model (beta.3, from the 2026-12-06/07 traces): switching Auto -> Manual takes
+    # switch_ms; the unit reports Manual · Low report_ms after the mode command, and a speed (A04)
+    # that arrives before the switch is done is accepted but not applied. Off when not set.
+    switch_ms: dict[str, int] = field(default_factory=dict)
+    report_ms: int = 507
+    _switch_end: dict[str, int] = field(default_factory=dict)
 
     def add_device(self, device_id: str, **attributes: str) -> None:
         """Add a device with its reported attributes (A02 power, A03 mode, ...)."""
@@ -112,6 +121,9 @@ class FakeWinixCloud:
         else:
             raise AssertionError(f"unexpected URL {url}")
         self.requests.append(request)
+        arrived = int(time.time() * 1000)
+        if self.before_answer is not None:
+            self.before_answer(request)
 
         for rule in self.rules:
             if rule.count > 0 and rule.match(request):
@@ -124,6 +136,27 @@ class FakeWinixCloud:
                     return FakeResponse(rule.status)
                 break
 
+        if request.kind == "ctrl" and request.device in self.switch_ms:
+            attributes = self.attributes[request.device]
+            if (
+                request.attr == "A03"
+                and request.value == "02"
+                and attributes["A03"] != "02"
+            ):
+                self._switch_end[request.device] = (
+                    arrived + self.switch_ms[request.device]
+                )
+                attributes["A03"], attributes["A04"] = "02", "01"  # Manual lands at Low
+                self.creation_time[request.device] = arrived + self.report_ms
+                return FakeResponse(200)
+            if request.attr == "A04" and arrived < self._switch_end.get(
+                request.device, 0
+            ):
+                return FakeResponse(200)  # accepted (S100), never applied
+            if request.attr in ("A03", "A04", "A07"):
+                attributes[request.attr] = request.value
+                self.creation_time[request.device] = arrived + 200
+                return FakeResponse(200)
         if request.kind == "ctrl":
             self.attributes[request.device][request.attr] = request.value
             if request.attr == "A02" and request.value == "1":
