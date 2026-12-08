@@ -53,6 +53,9 @@ from .manager import WinixEntity, WinixManager
 
 ATTR_REPORTS_SINCE_COMMAND = "reports_since_command"
 ATTR_INTEGRATION_VERSION = "integration_version"
+ATTR_COMMAND_STATE = "command_state"
+ATTR_COMMAND_OUTCOME = "command_outcome"
+ATTR_COMMAND_ID = "command_id"
 ATTR_STATE_SOURCE = "state_source"
 ATTR_ON = "on"
 ATTR_MODE = "mode"
@@ -258,6 +261,10 @@ class WinixPurifier(WinixEntity, FanEntity):
         rows per command); the report time itself (creationTime) is in diagnostics and the command
         trace, not here: it would add a row at every new report. integration_version: this
         integration's running version (constant while loaded, so no extra rows).
+        command_state / command_outcome / command_id: the last command's state (sending,
+        verifying, resending, settled), how it ended (sent, confirmed, changed, not_applied,
+        no_report, failed) and its context id (command_state.py). They ride on the writes that end
+        a fan action and on polls: no write of their own.
         """
         state = self.device_wrapper.get_state()
         return {
@@ -265,6 +272,9 @@ class WinixPurifier(WinixEntity, FanEntity):
             ATTR_STATE_SOURCE: self.device_wrapper.state_source,
             ATTR_REPORTS_SINCE_COMMAND: self.device_wrapper.reports_since_command,
             ATTR_INTEGRATION_VERSION: self.coordinator.integration_version,
+            ATTR_COMMAND_STATE: self.device_wrapper.command_state,
+            ATTR_COMMAND_OUTCOME: self.device_wrapper.command_outcome,
+            ATTR_COMMAND_ID: self.device_wrapper.command_id,
         }
 
     @property
@@ -386,12 +396,16 @@ class WinixPurifier(WinixEntity, FanEntity):
     # (automations call them on every run).
     async def async_plasmawave_on(self) -> None:
         """Turn on plasma wave."""
-        await self._async_command(self.device_wrapper.async_plasmawave_on)
+        await self._async_command(
+            self.device_wrapper.async_plasmawave_on, intends=False
+        )
         self.async_write_ha_state()
 
     async def async_plasmawave_off(self) -> None:
         """Turn off plasma wave."""
-        await self._async_command(self.device_wrapper.async_plasmawave_off)
+        await self._async_command(
+            self.device_wrapper.async_plasmawave_off, intends=False
+        )
         self.async_write_ha_state()
 
     async def async_plasmawave_toggle(self) -> None:
@@ -403,7 +417,7 @@ class WinixPurifier(WinixEntity, FanEntity):
             else:
                 await self.device_wrapper.async_plasmawave_on()
 
-        await self._async_command(_toggle)
+        await self._async_command(_toggle, intends=False)
         self.async_write_ha_state()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
@@ -420,6 +434,9 @@ class WinixPurifier(WinixEntity, FanEntity):
 
         cmd: the service call's context id (traced as the command's id).
         """
+        intends = any(fields.get(key) is not None for key in ("on", "mode", "airflow"))
         return await self._async_command(
-            lambda: self.device_wrapper.async_set_state(**fields), cmd=cmd
+            lambda: self.device_wrapper.async_set_state(**fields),
+            cmd=cmd,
+            intends=intends,
         )

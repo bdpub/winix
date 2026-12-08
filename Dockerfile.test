@@ -1,6 +1,6 @@
 # Test image: Linux + Python 3.14 + Home Assistant's test package (the owner's Mac can't build HA's dependencies
 # natively). Run the tests with scripts/test.sh; pytest's settings are in pyproject.toml.
 FROM python:3.14-slim
-RUN pip install --no-cache-dir pytest-homeassistant-custom-component pycryptodome==3.23.0 winix==0.3.0
+RUN pip install --no-cache-dir pytest-homeassistant-custom-component pycryptodome==3.23.0 winix==0.3.0 hypothesis==6.170.34
 WORKDIR /src
 CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]

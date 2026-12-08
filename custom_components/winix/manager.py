@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from functools import partial
 
 from winix import WinixAccount, auth
 
@@ -49,18 +50,30 @@ class WinixEntity(CoordinatorEntity):
             sw_version=device_stub.sw_version,
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Also listen to this device's own updates (the extra poll after a command)."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.device_wrapper.add_listener(self._handle_coordinator_update)
+        )
+
     @property
     def available(self) -> bool:
         """Return True if the device is connected and its polls work (debounced in the wrapper)."""
         return self.device_wrapper.is_available
 
     async def _async_command[T](
-        self, func: Callable[[], Awaitable[T]], cmd: str | None = None
+        self,
+        func: Callable[[], Awaitable[T]],
+        cmd: str | None = None,
+        intends: bool = True,
     ) -> T:
         """Run a command sequence under the device's lock, to its end (see async_run_exclusive).
 
         Its cloud requests are traced under cmd, by default the context id of the service call
         that started it (Home Assistant sets the entity's context before calling the action).
+        intends: the command is meant to set power, mode or speed (False for PlasmaWave,
+        brightness, child lock...): only such a command supersedes a verify in progress.
         """
         if cmd is None and self._context is not None:
             cmd = self._context.id
@@ -70,7 +83,8 @@ class WinixEntity(CoordinatorEntity):
             func,
             trace=wrapper.trace,
             cmd=cmd,
-            on_start=lambda: wrapper.command_started(cmd),
+            on_start=lambda: wrapper.command_started(cmd, intends),
+            on_end=lambda: wrapper.command_finished(cmd),
         )
 
     def _async_write_state_and_schedule_refresh(self) -> None:
@@ -197,11 +211,42 @@ class WinixManager(DataUpdateCoordinator):
 
                 wrapper.trace.on_window_closed = self._fire_trace_event
                 wrapper.trace.version = self.integration_version
+                wrapper.schedule_poll = partial(self._schedule_device_poll, wrapper)
                 self._device_wrappers.append(wrapper)
 
             LOGGER.info("%d devices found", len(self._device_wrappers))
         else:
             LOGGER.info("No devices found")
+
+    def _schedule_device_poll(
+        self, wrapper: WinixDeviceWrapper, seconds: float
+    ) -> Callable[[], None]:
+        """Poll one device once after a delay (the command state machine's extra poll)."""
+
+        async def _poll(_now: datetime) -> None:
+            await self.async_poll_device(wrapper)
+
+        return async_call_later(
+            self.hass, seconds, HassJob(_poll, cancel_on_shutdown=True)
+        )
+
+    async def async_poll_device(self, wrapper: WinixDeviceWrapper) -> None:
+        """Poll one device now and update its entities (failures are counted as usual)."""
+        try:
+            await wrapper.update()
+        except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
+            LOGGER.debug("%s: extra poll failed: %s", wrapper.device_stub.alias, err)
+        # Only this device's entities: rewriting the others would give them a new last_reported
+        # without a poll (Air control counts last_reported as a report)
+        wrapper.notify_listeners()
+
+    def unload_devices(self) -> None:
+        """Stop each device's command state machine (cancel extra polls and resends)."""
+        for wrapper in self._device_wrappers:
+            try:
+                wrapper.unload()
+            except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+                LOGGER.debug("Command state unload failed", exc_info=True)
 
     def flush_traces(self, closed_by: str) -> None:
         """Close every device's open command window now and fire its event (unload, stop)."""

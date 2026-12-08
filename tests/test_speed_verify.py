@@ -633,7 +633,7 @@ async def test_verify_window(
         assert outcomes(entry)[-1][0] == "resent"
     else:
         assert len(cloud.controls()) == 2
-        assert outcomes(entry) == [("expired", "medium", None)]
+        assert outcomes(entry) == [("no_report", "medium", None)]
 
 
 async def test_verify_other_when_not_manual(
@@ -660,7 +660,7 @@ async def test_verify_other_when_not_manual(
     for _ in range(20):
         await asyncio.sleep(0)
     assert len(cloud.controls()) == 2
-    assert outcomes(entry) == [("other", "medium", "06")]
+    assert outcomes(entry) == [("not_applied", "medium", "06")]
 
 
 async def test_verify_outcome_in_the_event(
@@ -828,7 +828,7 @@ async def test_never_resend_over_a_sleep_report(
     await set_percentage(hass, 50)
     await _fresh_manual_report(entry, cloud, freezer, "06")
     assert len(cloud.controls()) == 2
-    assert outcomes(entry) == [("other", "medium", "06")]
+    assert outcomes(entry) == [("not_applied", "medium", "06")]
 
 
 async def test_failed_command_shows_the_polled_state_at_once(

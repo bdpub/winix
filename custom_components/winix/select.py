@@ -122,7 +122,8 @@ class WinixSelectEntity(WinixEntity, SelectEntity):
         await self._async_command(
             lambda: self.entity_description.select_option_fn(
                 self.device_wrapper, option
-            )
+            ),
+            intends=False,
         )
         self.async_write_ha_state()
 

@@ -71,6 +71,88 @@ class FakeResponse:
         return '{"statusCode":200,"headers":{"resultCode":"S100","resultMessage":""},"body":{}}'
 
 
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@dataclass
+class PurifierModel:
+    """A purifier as the cloud sees it: its state, and the reports it makes (pure, no I/O).
+
+    - The clock is injected (epoch ms; the tests' frozen clock by default).
+    - A report is made `report_delay_ms` after each change, and only on a change (or a routine
+      report); the cloud serves it `visible_delay_ms` after it was made, and until then the
+      previous report (a stale one).
+    - Switching Auto (or Sleep) to Manual lands at Low; a speed (A04) that arrives within
+      `switch_ms` of that switch is accepted but not applied (the dropped-speed fault).
+    - A change at the unit (buttons, the Winix app) and Winix Auto changing its own airflow.
+    """
+
+    attrs: dict[str, str] = field(
+        default_factory=lambda: {"A02": "1", "A03": "01", "A04": "06", "A07": "0"}
+    )
+    clock: Callable[[], int] = _now_ms
+    switch_ms: int = 0
+    report_delay_ms: int = 300
+    visible_delay_ms: int = 0
+    reports: list[tuple[int, dict[str, str]]] = field(default_factory=list)
+    switch_end: int = 0
+    applied: list[tuple[int, str, str]] = field(
+        default_factory=list
+    )  # (at, attr, value)
+
+    def __post_init__(self) -> None:
+        """Start with one report, made a minute ago."""
+        if not self.reports:
+            self.reports.append((self.clock() - 60_000, dict(self.attrs)))
+
+    def _report(self) -> None:
+        self.reports.append((self.clock() + self.report_delay_ms, dict(self.attrs)))
+
+    def command(self, attr: str, value: str) -> bool:
+        """Apply a control request; return True if the unit applied it."""
+        now = self.clock()
+        before = dict(self.attrs)
+        if attr == "A03" and value == "02" and self.attrs.get("A03") != "02":
+            self.attrs["A03"], self.attrs["A04"] = "02", "01"  # Manual lands at Low
+            self.switch_end = now + self.switch_ms
+        elif attr == "A03" and value == "02" and self.attrs.get("A04") == "06":
+            self.attrs["A04"] = "01"  # Sleep -> Manual: Low
+            self.switch_end = now + self.switch_ms
+        elif attr == "A04" and now < self.switch_end:
+            return False  # accepted, never applied
+        elif attr == "A02" and value == "1" and self.attrs.get("A02") != "1":
+            self.attrs["A02"] = "1"
+            self.attrs["A07"] = "1"  # power-on turns PlasmaWave on (C909)
+        else:
+            self.attrs[attr] = value
+        self.applied.append((now, attr, value))
+        if self.attrs != before:
+            self._report()
+        return True
+
+    def unit_change(self, **attrs: str) -> None:
+        """Someone changes the purifier at the unit or in the Winix app."""
+        self.attrs.update(attrs)
+        self._report()
+
+    def auto_speed(self, code: str) -> None:
+        """Winix Auto changes its own airflow (no-op unless in Auto)."""
+        if self.attrs.get("A03") == "01" and self.attrs.get("A02") == "1":
+            self.attrs["A04"] = code
+            self._report()
+
+    def routine_report(self) -> None:
+        """The unit reports without a change (every few minutes)."""
+        self._report()
+
+    def visible(self) -> tuple[int, dict[str, str]]:
+        """The report the cloud serves now: the latest made and visible."""
+        now = self.clock()
+        shown = [r for r in self.reports if r[0] + self.visible_delay_ms <= now]
+        return max(shown, key=lambda r: r[0]) if shown else self.reports[0]
+
+
 @dataclass
 class FakeWinixCloud:
     """The fake cloud."""
@@ -90,6 +172,8 @@ class FakeWinixCloud:
     switch_ms: dict[str, int] = field(default_factory=dict)
     report_ms: int = 507
     _switch_end: dict[str, int] = field(default_factory=dict)
+    # Devices served by a PurifierModel (control requests applied to it, reports from it)
+    models: dict[str, PurifierModel] = field(default_factory=dict)
 
     def add_device(self, device_id: str, **attributes: str) -> None:
         """Add a device with its reported attributes (A02 power, A03 mode, ...)."""
@@ -136,6 +220,32 @@ class FakeWinixCloud:
                     return FakeResponse(rule.status)
                 break
 
+        model = self.models.get(request.device)
+        if model is not None and request.kind == "ctrl":
+            model.command(request.attr, request.value)
+            return FakeResponse(200)
+        if model is not None and request.kind == "state":
+            made, attrs = model.visible()
+            return FakeResponse(
+                200,
+                {
+                    "statusCode": 200,
+                    "headers": {"resultCode": "S100", "resultMessage": ""},
+                    "body": {
+                        "deviceId": request.device,
+                        "data": [
+                            {
+                                "attributes": {
+                                    **self.attributes.get(request.device, {}),
+                                    **attrs,
+                                },
+                                "rssi": "-55",
+                                "creationTime": made,
+                            }
+                        ],
+                    },
+                },
+            )
         if request.kind == "ctrl" and request.device in self.switch_ms:
             attributes = self.attributes[request.device]
             if (

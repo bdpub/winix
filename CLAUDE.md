@@ -11,7 +11,12 @@ attribute it would add a recorder row per report); bd.6-beta.2: a constant `inte
 (the same version, read once from the manifest via `async_get_integration`) in every trace event and in diagnostics; bd.6-beta.3 (issue #30 traces): 2 s wait between
 the switch to Manual and the speed (from Auto/Sleep), verify the speed at the first fresh report within 60 s (`VERIFY_WINDOW_S`) and resend it once (outcome recorded in the trace),
 stale reports (made before the last request) don't overwrite an optimistic state, fresh reports counted from the last
-request's start (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
+request's start; bd.7 (issue #35): a per-device command state machine (`command_state.py`, pure `step()`; the wrapper
+feeds it events and carries out its actions): speed and Auto commands verified, `confirmed` / `changed` (wrong
+report made > 10 s after the request) / `not_applied` / `no_report` / `sent` / `failed`, one resend, an extra poll
+5 s after a verified command, fan attributes `command_state` / `command_outcome` / `command_id`; a PlasmaWave-only
+command no longer supersedes a verify. Tests: transition table, Hypothesis state machines (`hypothesis` in the test
+image), replays of scrubbed real traces (`tests/fixtures/traces.json`: neutral names, relative times) (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
 Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
 data.
 Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once per clone: `git config core.hooksPath .githooks`) and `scripts/check-private.sh --all` in the tests; the denylist lives only in the private home-assistant repo. Never commit or push with `--no-verify`.

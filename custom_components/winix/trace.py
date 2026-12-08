@@ -227,19 +227,10 @@ class CommandTrace:
         self._cmd_start = t0
         self._last_counted = None
 
-    def verify(
-        self, cmd: str | None, outcome: str, speed: str, reported: str | None = None
-    ) -> None:
-        """Record how the check of a speed command ended (see WinixDeviceWrapper)."""
-        record: Record = {
-            "type": "verify",
-            "cmd": cmd,
-            "t": self.now_ms(),
-            "outcome": outcome,
-            "speed": speed,
-        }
-        if reported is not None:
-            record["reported"] = reported
+    def record(self, data: Record) -> None:
+        """Add a record (e.g. a command state transition); kept like requests when a window is cut."""
+        record = dict(data)
+        record.setdefault("t", self.now_ms())
         self.ring.append(record)
         if self._window is not None:
             self._add_to_window(record)

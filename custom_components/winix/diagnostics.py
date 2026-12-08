@@ -27,6 +27,9 @@ async def async_get_config_entry_diagnostics(
                 "available": wrapper.is_available,
                 "failed_polls_in_a_row": wrapper.failed_polls,
                 "state_source": wrapper.state_source,
+                "command_state": wrapper.command_state,
+                "command_outcome": wrapper.command_outcome,
+                "command_id": wrapper.command_id,
                 **wrapper.trace.as_diagnostics(),
             }
         )

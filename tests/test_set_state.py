@@ -448,23 +448,24 @@ async def test_cloud_reports_disconnected_is_unavailable_at_once(
 async def test_set_state_no_optimistic_write(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry
 ) -> None:
-    """The entity changes only when the cloud reports (next poll); set_state polls nothing."""
+    """The entity changes only when the cloud reports; set_state writes nothing itself. The
+    command state machine's one extra poll (VERIFY_POLL_DELAY_S) brings the report."""
     before = hass.states.get(FAN_LIVING)
     assert before.attributes[ATTR_PRESET_MODE] == "Auto (PlasmaWave off)"
 
     response = await set_state(hass, FAN_LIVING, mode="manual", airflow="high")
     assert response[FAN_LIVING]["ok"]
-
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
     await hass.async_block_till_done()
 
     after = hass.states.get(FAN_LIVING)
     assert after.state == before.state
     assert after.attributes == before.attributes
     assert after.last_updated == before.last_updated
-    assert cloud.polls() == 0  # no forced refresh
+    assert cloud.polls() == 0  # nothing until the extra poll
 
-    await entry.runtime_data.async_refresh()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+    await hass.async_block_till_done()
+    assert cloud.polls() == 2  # one poll of this device (connection + state)
     polled = hass.states.get(FAN_LIVING)
     assert polled.attributes[ATTR_PRESET_MODE] == "Manual (PlasmaWave off)"
     assert polled.attributes[ATTR_PERCENTAGE] == 75
@@ -524,9 +525,10 @@ async def test_set_percentage_optimistic_state_is_requested_speed(
         (LIVING, AIRFLOW, MEDIUM),
     ]
 
+    # One extra poll of this device after the speed (the command state machine), nothing more
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
     await hass.async_block_till_done()
-    assert cloud.polls() == 0
+    assert cloud.polls() == 2
 
 
 async def test_set_preset_auto_optimistic_airflow_unknown(
@@ -583,7 +585,10 @@ async def test_speed_change_on_a_running_purifier_leaves_plasmawave_off(
     """beta.4: a person's (or the automation's) speed change sends no power-on to a running purifier,
     so the C909 doesn't turn PlasmaWave back on (2026-12-04 night)."""
     await hass.services.async_call(
-        FAN_DOMAIN, "set_percentage", {ATTR_ENTITY_ID: FAN_LIVING, ATTR_PERCENTAGE: 50}, blocking=True
+        FAN_DOMAIN,
+        "set_percentage",
+        {ATTR_ENTITY_ID: FAN_LIVING, ATTR_PERCENTAGE: 50},
+        blocking=True,
     )
     assert (LIVING, POWER, ON) not in cloud.controls()
     assert cloud.attributes[LIVING][PLASMA] == OFF
@@ -593,10 +598,16 @@ async def test_set_state_powers_on_a_purifier_that_is_off(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry
 ) -> None:
     """Off (as last reported): a mode change powers it on first; PlasmaWave false fixes the side effect."""
-    await hass.services.async_call(FAN_DOMAIN, "turn_off", {ATTR_ENTITY_ID: FAN_LIVING}, blocking=True)
+    await hass.services.async_call(
+        FAN_DOMAIN, "turn_off", {ATTR_ENTITY_ID: FAN_LIVING}, blocking=True
+    )
     cloud.requests.clear()
     await set_state(hass, FAN_LIVING, mode="auto", plasmawave=False)
-    assert cloud.controls() == [(LIVING, POWER, ON), (LIVING, MODE, AUTO), (LIVING, PLASMA, OFF)]
+    assert cloud.controls() == [
+        (LIVING, POWER, ON),
+        (LIVING, MODE, AUTO),
+        (LIVING, PLASMA, OFF),
+    ]
     assert cloud.attributes[LIVING][PLASMA] == OFF
 
 

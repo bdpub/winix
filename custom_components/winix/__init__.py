@@ -155,6 +155,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
     @callback
     def _flush_traces_on_stop(_: Event) -> None:
         """Fire the open command windows' trace events before Home Assistant stops."""
+        manager.unload_devices()
         manager.flush_traces("stop")
 
     entry.async_on_unload(
@@ -323,6 +324,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Open command windows would be lost with the device wrappers: fire their trace events now.
     manager = getattr(entry, "runtime_data", None)
     if isinstance(manager, WinixManager):
+        manager.unload_devices()
         manager.flush_traces("unload")
 
     unload_ok = await hass.config_entries.async_unload_platforms(

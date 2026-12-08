@@ -96,13 +96,13 @@ class WinixSwitchEntity(WinixEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the entity off."""
         if await self._async_command(
-            lambda: self.entity_description.off_fn(self.device_wrapper)
+            lambda: self.entity_description.off_fn(self.device_wrapper), intends=False
         ):
             self.schedule_update_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
         if await self._async_command(
-            lambda: self.entity_description.on_fn(self.device_wrapper)
+            lambda: self.entity_description.on_fn(self.device_wrapper), intends=False
         ):
             self.schedule_update_ha_state()

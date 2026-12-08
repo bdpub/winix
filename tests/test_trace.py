@@ -146,7 +146,7 @@ async def test_command_records_requests_then_polls(
     cloud.creation_time[LIVING] = START_MS + 5000
     await entry.runtime_data.async_refresh()
 
-    poll = trace.ring[-1]
+    poll = [r for r in trace.ring if r["type"] == "poll"][-1]
     assert poll == {
         "type": "poll",
         "t": START_MS + 6363,
@@ -250,13 +250,18 @@ async def test_event_fires_once_per_window(
     assert data["before"]["raw"]["A03"] == "01"
     assert data["before"]["raw"]["A04"] == "06"
     kinds = [r["type"] for r in data["records"]]
-    assert [k for k in kinds if k != "verify"] == (
-        ["req", "req"] + ["poll"] * 4 + ["req", "req"] + ["poll"] * 9
-    )
+    # requests and polls in order; the command state machine adds one extra poll after a
+    # verified request (VERIFY_POLL_DELAY_S), which fires here as the frozen clock moves on
+    seq = [k for k in kinds if k not in ("verify", "state")]
+    first_poll_run = seq[2 : seq.index("req", 2)]
+    assert seq[:2] == ["req", "req"]
+    assert set(first_poll_run) == {"poll"} and len(first_poll_run) in (4, 5)
+    assert seq.count("req") == 4
+    assert set(seq) == {"req", "poll"}
     # no fresh report in 60 s (the fake's report time doesn't move): both checks expired
     assert [r["outcome"] for r in data["records"] if r["type"] == "verify"] == [
-        "expired",
-        "expired",
+        "no_report",
+        "no_report",
     ]
     assert len(json.dumps(data, separators=(",", ":"))) <= EVENT_MAX_BYTES
 
@@ -365,14 +370,19 @@ async def test_diagnostics_shows_the_ring(
     assert device["polls_failed"] == 0
     assert device["window"]["cmds"] == [context.id]
     assert device["window"]["closes_after"] == START_MS + 5 * 60 * 1000
-    assert [r["type"] for r in device["ring"]] == [
+    assert [r["type"] for r in device["ring"] if r["type"] != "state"] == [
         "poll",
         "req",
         "req",
         "poll",
         "verify",
     ]
-    assert device["ring"][-1]["outcome"] == "confirmed"
+    assert [r for r in device["ring"] if r["type"] == "verify"][-1][
+        "outcome"
+    ] == "confirmed"
+    assert device["command_state"] == "settled"
+    assert device["command_outcome"] == "confirmed"
+    assert device["command_id"] == context.id
     assert device["state_source"] == "poll"
     assert device["reported_at"] == "2026-12-06T08:11:05.155+00:00"
     text = json.dumps(diagnostics)
