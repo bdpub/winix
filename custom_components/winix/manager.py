@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from functools import partial
+import time
 
 import aiohttp
 
@@ -29,6 +30,15 @@ from .helpers import Helpers, WinixException
 from .model import ModelsInfo
 
 STATE_REFRESH_DELAY = 4
+# 2.0.3-bd.8-beta.2/3, the adaptive poll interval: each back-off doubles the interval (from the option,
+# 60 s by default) up to MAX_SCAN_INTERVAL. After CLEAN_STEP_DOWN_S without one, that interval is
+# remembered as clean and the interval halves, never below the option, and never below an interval
+# that was clean for a day when the one below it was limited (the floor; tried again after
+# FLOOR_RETRY_S). Winix's allowance isn't published; this finds a rate it accepts and keeps it,
+# across reloads and restarts (backoff_store.py).
+MAX_SCAN_INTERVAL = 8 * 60
+CLEAN_STEP_DOWN_S = 24 * 60 * 60
+FLOOR_RETRY_S = 7 * 24 * 60 * 60
 
 
 class WinixEntity(CoordinatorEntity):
@@ -133,7 +143,8 @@ class WinixManager(DataUpdateCoordinator):
         self.models: ModelsInfo = ModelsInfo()
         # This integration's running version (manifest), set at setup; constant while loaded.
         self.integration_version: str | None = None
-        self.scan_interval = scan_interval
+        self.scan_interval = scan_interval  # the option (the floor of the adaptive interval)
+
         # The account-wide back-off (2.0.3-bd.8): every device's requests go through it. Its changes
         # (backing off, answering again) rewrite every entity (the fans' rate_limited attribute).
         # One per Winix account, kept across set-up attempts and reloads (passed in from hass.data).
@@ -147,10 +158,95 @@ class WinixManager(DataUpdateCoordinator):
             update_interval=timedelta(seconds=scan_interval),
             config_entry=entry,
         )
+        # a reload keeps the adaptive interval (on the account's gate)
+        self.update_interval = timedelta(seconds=self.current_interval)
+        # Set by setup: save the gate's state (backoff_store.py) after a change
+        self.on_gate_saved: Callable[[], None] | None = None
+        self._conn_turn = 0  # round-robin: whose connection status is asked next
 
     def _gate_changed(self) -> None:
-        """Backing off started or ended: rewrite the entities (rate_limited)."""
+        """Backing off started or ended: slow down (started) or start the clean clock (ended);
+        save the state; rewrite the entities (rate_limited)."""
+        gate = self.gate
+        if gate.backing_off:
+            if gate.safe_level is not None and gate.safe_level > self.slow_level:
+                # limited below an interval that was clean for a day: stay there from now on
+                gate.floor_level, gate.floor_at = gate.safe_level, time.time()
+            if self.scan_interval * 2 ** (self.slow_level + 1) <= MAX_SCAN_INTERVAL:
+                self.slow_level += 1
+                self._apply_interval("Winix limited us")
+            self._clean_since = None
+        else:
+            self._clean_since = time.time()
+        self._save()
         self.async_update_listeners()
+
+    def _save(self) -> None:
+        if self.on_gate_saved is not None:
+            self.on_gate_saved()
+
+    # the adaptive interval's state lives on the account's gate, so a reload keeps it
+    @property
+    def slow_level(self) -> int:
+        """The adaptive interval's level: scan_interval * 2**slow_level."""
+        return self.gate.slow_level
+
+    @slow_level.setter
+    def slow_level(self, value: int) -> None:
+        self.gate.slow_level = value
+
+    @property
+    def _clean_since(self) -> float | None:
+        return self.gate.clean_since
+
+    @_clean_since.setter
+    def _clean_since(self, value: float | None) -> None:
+        self.gate.clean_since = value
+
+    @property
+    def current_interval(self) -> int:
+        """The poll interval now (seconds): the option, doubled per back-off level."""
+        return min(self.scan_interval * 2**self.slow_level, max(self.scan_interval, MAX_SCAN_INTERVAL))
+
+    def _apply_interval(self, why: str) -> None:
+        self.update_interval = timedelta(seconds=self.current_interval)
+        LOGGER.warning("%s: polling every %d s now", why, self.current_interval)
+
+    def _step_down(self) -> None:
+        """After CLEAN_STEP_DOWN_S without a back-off: this interval is clean (remembered); halve it,
+        unless that's below the option or the floor."""
+        gate = self.gate
+        if self._clean_since is None or gate.backing_off:
+            return
+        now = time.time()
+        if gate.floor_at is not None and now - gate.floor_at >= FLOOR_RETRY_S:
+            gate.floor_level, gate.floor_at = 0, None  # a week on: try below it once more
+            self._save()
+        if now - self._clean_since < CLEAN_STEP_DOWN_S:
+            return
+        self._clean_since = now
+        gate.safe_level = self.slow_level
+        if self.slow_level > max(0, gate.floor_level):
+            self.slow_level -= 1
+            self._apply_interval(f"No Winix limit for {CLEAN_STEP_DOWN_S // 3600} h")
+        self._save()
+
+    def _connection_turn(self) -> WinixDeviceWrapper | None:
+        """The one device whose poll also asks for the connection status this round (bd.8-beta.3):
+        the most overdue, ties in turn; none while the back-off waits."""
+        if self.gate.backing_off:
+            return None
+        devices = [w for w in self._device_wrappers if self.device_enabled(w)]
+        if not devices:
+            return None
+        n = len(devices)
+        order = [devices[(self._conn_turn + i) % n] for i in range(n)]
+        due = [(w.connection_check_overdue(), -i, w) for i, w in enumerate(order) if w.connection_check_overdue() > 0]
+        if not due:
+            return None
+        chosen = max(due, key=lambda x: (x[0], x[1]))[2]
+        self._conn_turn = (devices.index(chosen) + 1) % n
+        return chosen
 
     def device_enabled(self, wrapper: WinixDeviceWrapper) -> bool:
         """Return False if the owner disabled this device in Home Assistant (it isn't polled)."""
@@ -179,6 +275,7 @@ class WinixManager(DataUpdateCoordinator):
 
         LOGGER.debug("Updating devices")
         failed = polled = 0
+        conn = self._connection_turn()
         for device_wrapper in self._device_wrappers:
             if not self.device_enabled(device_wrapper):
                 continue
@@ -188,7 +285,7 @@ class WinixManager(DataUpdateCoordinator):
             polled += 1
             was_available = device_wrapper.is_available
             try:
-                await device_wrapper.update()
+                await device_wrapper.update(check_connection=device_wrapper is conn)
             except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
                 failed += 1
                 if self.gate.backing_off:
@@ -212,6 +309,7 @@ class WinixManager(DataUpdateCoordinator):
             raise UpdateFailed("No Winix device could be polled")
         if polled:
             self._polled_once = True
+        self._step_down()
 
     def update_features(self) -> None:
         """Update the supported features based on the current state."""
@@ -308,7 +406,7 @@ class WinixManager(DataUpdateCoordinator):
         if (self.gate.backing_off and not self.gate.can_probe()) or not self.device_enabled(wrapper):
             return
         try:
-            await wrapper.update()
+            await wrapper.update(check_connection=False)  # the state alone: one request
         except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
             LOGGER.debug("%s: extra poll failed: %s", wrapper.device_stub.alias, err)
         # Only this device's entities: rewriting the others would give them a new last_reported

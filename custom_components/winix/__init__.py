@@ -3,6 +3,8 @@
 from collections.abc import Iterable
 from typing import Final
 
+import hashlib
+
 from awesomeversion import AwesomeVersion
 from winix import auth
 
@@ -27,6 +29,7 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 
 from .const import (
@@ -59,6 +62,8 @@ SUPPORTED_PLATFORMS = [
 ]
 # 2.0.3-bd.8: 60 s (was 30): Winix rate-limits an account polled every 30 s with several devices. An option.
 DEFAULT_SCAN_INTERVAL: Final = 60
+BACKOFF_STORE_KEY: Final = "winix.backoff"
+BACKOFF_STORE_VERSION: Final = 1
 CONF_SCAN_INTERVAL: Final = "scan_interval"
 
 
@@ -83,9 +88,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
     # The account's back-off (2.0.3-bd.8), kept across set-up attempts and reloads: while Winix
     # rate-limits the account, a retried set-up sends nothing (not even the sign-in or device list)
     # until the wait is over.
-    gates: dict[str, CloudGate] = hass.data.setdefault(WINIX_DOMAIN, {}).setdefault("gates", {})
-    account = str(user_input.get(CONF_USERNAME, entry.entry_id)).strip().lower()
-    gate = gates.setdefault(account, CloudGate(logger=LOGGER))
+    # bd.8-beta.3: and across restarts: the learned poll interval and a running back-off are saved
+    # (.storage/winix.backoff, keyed by a hash of the login).
+    data = hass.data.setdefault(WINIX_DOMAIN, {})
+    gates: dict[str, CloudGate] = data.setdefault("gates", {})
+    if "store" not in data:
+        data["store"] = Store(hass, BACKOFF_STORE_VERSION, BACKOFF_STORE_KEY)
+        data["saved"] = await data["store"].async_load() or {}
+    store: Store = data["store"]
+    account = hashlib.sha256(
+        str(user_input.get(CONF_USERNAME, entry.entry_id)).strip().lower().encode()
+    ).hexdigest()[:16]
+    if account not in gates:
+        gates[account] = CloudGate(logger=LOGGER)
+        gates[account].from_store(data["saved"].get(account) or {})
+    gate = gates[account]
+
+    def _save_gates() -> None:
+        store.async_delay_save(lambda: {key: g.to_store() for key, g in gates.items()}, 5)
     if gate.backing_off and not gate.can_probe():
         raise ConfigEntryNotReady(
             f"Winix is rate-limiting this account; next try in {max(1, round(gate.wait_left() / 60))} min"
@@ -123,6 +143,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
 
     scan_interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
     manager = WinixManager(hass, entry, auth_response, scan_interval, client, gate)
+    manager.on_gate_saved = _save_gates
     # The running version, read once from the loaded manifest: on the fans and in the traces.
     integration = await async_get_integration(hass, WINIX_DOMAIN)
     manager.integration_version = (

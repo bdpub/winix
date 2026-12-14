@@ -389,7 +389,7 @@ async def test_set_state_unavailable_entity_raises(
 ) -> None:
     """An unavailable purifier raises (an entity service would skip it silently); nothing sent."""
     cloud.rules.append(
-        Rule(lambda r: r.kind == "conn" and r.device == LIVING, status=500, count=3)
+        Rule(lambda r: r.kind != "ctrl" and r.device == LIVING, status=500, count=3)
     )
     manager = entry.runtime_data
     for _ in range(3):
@@ -406,7 +406,7 @@ async def test_availability_debounced_and_devices_independent(
 ) -> None:
     """Unavailable only after 3 failed polls in a row; the other device keeps updating meanwhile."""
     cloud.rules.append(
-        Rule(lambda r: r.kind == "conn" and r.device == LIVING, status=503, count=3)
+        Rule(lambda r: r.kind != "ctrl" and r.device == LIVING, status=503, count=3)
     )
     manager = entry.runtime_data
 
@@ -436,9 +436,14 @@ async def test_availability_debounced_and_devices_independent(
 async def test_cloud_reports_disconnected_is_unavailable_at_once(
     hass: HomeAssistant, cloud: FakeWinixCloud, entry
 ) -> None:
-    """A successful poll saying the device is offline is a fact, not a failure: no debounce."""
+    """A successful poll saying the device is offline is a fact, not a failure: no debounce. The
+    connection status is asked every CONNECTION_CHECK_S (bd.8-beta.2): the first one after it."""
+    from unittest.mock import patch  # noqa: PLC0415
+
     cloud.connected[LIVING] = False
-    await entry.runtime_data.async_refresh()
+    with patch("custom_components.winix.device_wrapper.CONNECTION_CHECK_S", 0):
+        for _ in range(2):  # one device's connection status per round (bd.8-beta.3)
+            await entry.runtime_data.async_refresh()
     assert hass.states.get(FAN_LIVING).state == STATE_UNAVAILABLE
 
 
@@ -465,7 +470,7 @@ async def test_set_state_no_optimistic_write(
 
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
     await hass.async_block_till_done()
-    assert cloud.polls() == 2  # one poll of this device (connection + state)
+    assert cloud.polls() == 1  # one poll of this device (the state; bd.8-beta.2: no connection check)
     polled = hass.states.get(FAN_LIVING)
     assert polled.attributes[ATTR_PRESET_MODE] == "Manual (PlasmaWave off)"
     assert polled.attributes[ATTR_PERCENTAGE] == 75
@@ -528,7 +533,7 @@ async def test_set_percentage_optimistic_state_is_requested_speed(
     # One extra poll of this device after the speed (the command state machine), nothing more
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
     await hass.async_block_till_done()
-    assert cloud.polls() == 2
+    assert cloud.polls() == 1  # this device's state (bd.8-beta.2: no connection check)
 
 
 async def test_set_preset_auto_optimistic_airflow_unknown(

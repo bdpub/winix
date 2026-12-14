@@ -302,8 +302,14 @@ class WinixDriver:
             self.state_keys[category][state_key],
         )
 
-    async def get_states(self) -> tuple[dict[str, str | int], dict[str, str], bool]:
+    async def get_states(
+        self, check_connection: bool = True
+    ) -> tuple[dict[str, str | int], dict[str, str], bool]:
         """Get the device computed and raw states.
+
+        check_connection=False (2.0.3-bd.8-beta.2): skip the connection-status request and ask for
+        the state only (one request instead of two); the device is then taken as connected. The
+        wrapper asks for the connection status every CONNECTION_CHECK_S and after any trouble.
 
         This raises HomeAssistantError on communication errors, but returns an empty dict if the response is successfully received but doesn't contain expected data.
         This allows callers to handle missing data without crashing.
@@ -319,6 +325,9 @@ class WinixDriver:
         """
 
         self.last_report = {}
+
+        if not check_connection:
+            return await self._get_state_data()
 
         # First get the device connection status, and if connected, then get the device state data. If not connected, return empty dicts.
         json = await self._gated_json(
@@ -338,7 +347,10 @@ class WinixDriver:
 
         if connected_payload != "Y":
             return {}, {}, False
+        return await self._get_state_data()
 
+    async def _get_state_data(self) -> tuple[dict[str, str | int], dict[str, str], bool]:
+        """The state request and its parsing (connected: True)."""
         json = await self._gated_json(
             self.STATE_URL.format(deviceid=self.device_id), "data", WinixTransientError
         )

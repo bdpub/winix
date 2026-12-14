@@ -228,8 +228,8 @@ async def test_extra_poll_after_a_verified_command(
     freezer.tick(timedelta(seconds=5.5))
     async_fire_time_changed(hass, dt_util.utcnow())
     await hass.async_block_till_done()
-    assert cloud.polls() == polls + 2  # connection + state of that one purifier
-    assert {r.device for r in cloud.requests[-2:]} == {A}
+    assert cloud.polls() == polls + 1  # the state of that one purifier (bd.8-beta.2: no connection check)
+    assert {r.device for r in cloud.requests[-1:]} == {A}
     assert attrs(hass, FAN_A) == ("settled", "confirmed", context.id)
 
 

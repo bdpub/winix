@@ -64,6 +64,10 @@ _LOGGER = logging.getLogger(__name__)
 # A device shows as unavailable only after this many polls in a row have failed, so one failed
 # poll doesn't flip it (and add offline/online rows downstream).
 UNAVAILABLE_AFTER_FAILED_POLLS = 3
+# 2.0.3-bd.8-beta.2: the connection-status request ("download connection status data") is made at
+# most this often per device, and after any trouble (a failed poll, not connected); otherwise a poll
+# is the state request alone. A purifier unplugged shows as offline within this time.
+CONNECTION_CHECK_S = 15 * 60
 
 # Where the cached state last came from: a poll of the cloud, or a command's optimistic write.
 STATE_SOURCE_POLL = "poll"
@@ -310,6 +314,8 @@ class WinixDeviceWrapper:
         self._listeners: list[Callable[[], None]] = []
         # Set by the manager: schedule one poll of this device after a delay; returns a canceller
         self.schedule_poll: Callable[[float], Callable[[], None]] | None = None
+        self._connection_checked: float | None = None  # monotonic: the last connection-status answer
+        self._poll_errors = 0  # polls in a row that failed with a request (not the gate's skips)
 
     @property
     def gate(self) -> CloudGate | None:
@@ -540,25 +546,54 @@ class WinixDeviceWrapper:
         self._features.supports_child_lock = self.is_child_lock_on is not None
         self._features.supports_uv_sanitize = self.is_uv_sanitize_on is not None
 
-    async def update(self) -> None:
+    async def update(self, check_connection: bool | None = None) -> None:
         """Update the device data.
 
         On failure the last state is kept and the failure counted; the device turns unavailable
         only after UNAVAILABLE_AFTER_FAILED_POLLS failures in a row (see is_available).
+        check_connection: ask for the connection status too (two requests); None: if it's due here.
+        The manager decides it per round, one device at a time (bd.8-beta.3).
         """
         async with self._poll_lock:
-            await self._async_update()
+            await self._async_update(
+                self.connection_check_due() if check_connection is None else check_connection
+            )
 
-    async def _async_update(self) -> None:
+    def connection_check_due(self) -> bool:
+        """Should this device's next poll ask for the connection status? Every CONNECTION_CHECK_S,
+        and while something is off: not connected, or a poll that failed with a request. A poll the
+        back-off skipped isn't trouble (bd.8-beta.3: after a back-off every device came due at once).
+        Never asked yet: due (the manager asks one device per round)."""
+        return (
+            self._connection_checked is None
+            or not self._connected
+            or self._poll_errors > 0
+            or time.monotonic() - self._connection_checked >= CONNECTION_CHECK_S
+        )
+
+    def connection_check_overdue(self) -> float:
+        """How long past due (s) the connection check is, for the manager's round-robin (0: not due)."""
+        if not self.connection_check_due():
+            return 0.0
+        if self._connection_checked is None:
+            return float("inf")
+        return max(1.0, time.monotonic() - self._connection_checked - CONNECTION_CHECK_S)
+
+    async def _async_update(self, check: bool = True) -> None:
         try:
-            state, raw_state, connected = await self._driver.get_states()
+            state, raw_state, connected = await self._driver.get_states(check_connection=check)
+            if check:
+                self._connection_checked = time.monotonic()
         except Exception as err:
             self._failed_polls += 1
             code = _error_code(err)
+            if code != RATE_LIMITED:
+                self._poll_errors += 1
             _trace_guarded(self.trace.poll_failed, code)
             self._event(cs.Poll(False))
             raise
         self._failed_polls = 0
+        self._poll_errors = 0
 
         report = getattr(self._driver, "last_report", None)
         creation = (

@@ -298,7 +298,7 @@ async def test_429_stops_every_poll_then_one_probe_resumes(
     assert len(cloud.requests) == 2
     cloud.rules.clear()
     await tick(entry, freezer, 61)  # the probe works: every device polled again
-    assert [r.kind for r in cloud.requests[2:]] == ["conn", "state", "conn", "state"]
+    assert [r.kind for r in cloud.requests[2:]] == ["state", "state"]  # skipped polls aren't trouble (F2)
     assert hass.states.get(FAN_A).attributes["rate_limited"] is False
     logged = [r.getMessage() for r in caplog.records if r.name.startswith("custom_components.winix") and r.levelno >= logging.WARNING]
     assert len([m for m in logged if "rate-limited" in m]) == 1
@@ -313,7 +313,7 @@ async def test_retry_after_honoured_in_the_integration(hass: HomeAssistant, entr
         await tick(entry, freezer, 60)  # 240 s: still waiting
     assert len(cloud.requests) == 1
     await tick(entry, freezer, 61)
-    assert len(cloud.requests) == 5  # the probe worked: both devices
+    assert len(cloud.requests) == 3  # the probe worked: both devices (state only)
 
 
 async def test_devices_turn_unavailable_while_waiting(hass: HomeAssistant, entry, cloud, freezer) -> None:
@@ -476,7 +476,7 @@ async def test_reload_during_a_limit_sends_nothing(hass: HomeAssistant, entry, c
         assert entry.state is ConfigEntryState.SETUP_RETRY
         assert len(cloud.requests) == sent
         assert not patches[1].called and not login.called
-        assert hass.data[WINIX_DOMAIN]["gates"]["username"] is gate  # the same gate, still waiting
+        assert next(iter(hass.data[WINIX_DOMAIN]["gates"].values())) is gate  # the same gate, still waiting
         # once the wait is over the set-up goes ahead; its device list is the probe
         cloud.rules.clear()
         freezer.tick(timedelta(seconds=601))
@@ -503,5 +503,134 @@ async def test_device_list_429_at_setup_backs_off(hass: HomeAssistant, cloud, fr
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.SETUP_RETRY
-    gate = hass.data[WINIX_DOMAIN]["gates"]["username"]
+    gate = next(iter(hass.data[WINIX_DOMAIN]["gates"].values()))
     assert gate.backing_off and gate.reason == "http_429"
+
+
+# --- bd.8-beta.2: fewer requests per poll, and an interval that adapts ---------------------------
+
+
+async def test_connection_status_only_every_15_min(hass: HomeAssistant, entry, cloud, freezer) -> None:
+    """One request per device per poll (the state); the connection status every 15 min, one device
+    per round (bd.8-beta.3)."""
+    for _ in range(3):  # set-up asked A's; B's comes next round; then nothing is due
+        await tick(entry, freezer, 60)
+    assert [r.kind for r in cloud.requests] == ["state", "conn", "state", "state", "state", "state", "state"]
+    cloud.requests.clear()
+    await tick(entry, freezer, 15 * 60)  # both due: one per round
+    assert [r.kind for r in cloud.requests].count("conn") == 1
+    cloud.requests.clear()
+    await tick(entry, freezer, 60)
+    assert [r.kind for r in cloud.requests].count("conn") == 1
+
+
+async def test_connection_status_after_trouble(hass: HomeAssistant, entry, cloud, freezer) -> None:
+    await tick(entry, freezer, 60)  # B's first connection check
+    cloud.rules.append(Rule(lambda r: r.device == A and r.kind == "state", status=500))
+    await tick(entry, freezer, 60)  # A's state request fails
+    cloud.requests.clear()
+    await tick(entry, freezer, 60)
+    assert [(r.device, r.kind) for r in cloud.requests] == [(A, "conn"), (A, "state"), (B, "state")]
+
+
+async def test_after_a_back_off_one_connection_check_per_round(hass: HomeAssistant, entry, cloud, freezer) -> None:
+    """F2: skipped polls aren't trouble; recovery isn't every device's connection check at once."""
+    await tick(entry, freezer, 60)
+    cloud.rules.append(limited(count=1))
+    await tick(entry, freezer, 60)
+    for _ in range(3):
+        await tick(entry, freezer, 60)
+    assert not entry.runtime_data.gate.backing_off
+    rounds: list[list[str]] = []
+    start = 0
+    for _ in range(2):
+        start = len(cloud.requests)
+        await tick(entry, freezer, 120)
+        rounds.append([r.kind for r in cloud.requests[start:]])
+    assert all(k.count("conn") <= 1 for k in rounds), rounds
+
+
+async def test_interval_learns_and_keeps_a_floor(hass: HomeAssistant, entry, cloud, freezer) -> None:
+    """F1: halve only after a clean day; limited below a day-clean interval: stay at it."""
+    manager = entry.runtime_data
+
+    async def limit_once() -> None:
+        cloud.rules.append(limited(count=1))
+        await tick(entry, freezer, manager.update_interval.total_seconds())
+        while manager.gate.backing_off:
+            await tick(entry, freezer, 60)
+
+    await limit_once()
+    await limit_once()
+    assert manager.update_interval == timedelta(seconds=240)
+    await tick(entry, freezer, 2 * 3600)
+    assert manager.update_interval == timedelta(seconds=240)  # 2 h clean isn't enough now
+    await tick(entry, freezer, 24 * 3600)  # a clean day: 240 s remembered as clean; try 120 s
+    assert manager.update_interval == timedelta(seconds=120)
+    await limit_once()  # limited at 120 s: back to 240 s, and that is the floor
+    assert manager.update_interval == timedelta(seconds=240)
+    assert manager.gate.floor_level == 2
+    await tick(entry, freezer, 24 * 3600)
+    await tick(entry, freezer, 24 * 3600)
+    assert manager.update_interval == timedelta(seconds=240)  # not below the floor
+
+
+async def test_learned_interval_survives_a_restart(hass: HomeAssistant, entry, cloud, freezer, hass_storage) -> None:
+    """F1: the gate's state is saved; a restart (a fresh hass.data) starts at the learned interval
+    and a back-off still running goes on."""
+    from contextlib import ExitStack  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    from custom_components.winix import BACKOFF_STORE_KEY  # noqa: PLC0415
+
+    cloud.rules.append(limited(count=1))
+    await tick(entry, freezer, 60)
+    await tick(entry, freezer, 61)
+    assert entry.runtime_data.update_interval == timedelta(seconds=120)
+    cloud.rules.append(limited(count=1, retry_after="900"))
+    await tick(entry, freezer, 120)  # backing off again, 15 min
+    freezer.tick(timedelta(seconds=10))
+    async_fire = __import__("pytest_homeassistant_custom_component.common", fromlist=["async_fire_time_changed"]).async_fire_time_changed
+    async_fire(hass)
+    await hass.async_block_till_done()
+    saved = hass_storage[BACKOFF_STORE_KEY]["data"]
+    assert next(iter(saved.values()))["slow_level"] == 2
+    # a restart: nothing in memory but the saved file
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop(WINIX_DOMAIN, None)
+    stubs = [purifier_stub(A, "Room A", "aa01"), purifier_stub(B, "Room B", "aa02")]
+    with ExitStack() as stack:
+        for p in _setup_patches(cloud, stubs):
+            stack.enter_context(p)
+        stack.enter_context(patch("custom_components.winix.Helpers.login", side_effect=Exception("offline")))
+        sent = len(cloud.requests)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        from homeassistant.config_entries import ConfigEntryState  # noqa: PLC0415
+
+        assert entry.state is ConfigEntryState.SETUP_RETRY  # the back-off goes on
+        assert len(cloud.requests) == sent
+        cloud.rules.clear()
+        freezer.tick(timedelta(seconds=900))
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data.update_interval == timedelta(seconds=240)
+
+
+async def test_interval_kept_across_reload(hass: HomeAssistant, entry, cloud, freezer) -> None:
+    from contextlib import ExitStack  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    cloud.rules.append(limited(count=1))
+    await tick(entry, freezer, 60)
+    await tick(entry, freezer, 61)
+    assert entry.runtime_data.update_interval == timedelta(seconds=120)
+    stubs = [purifier_stub(A, "Room A", "aa01"), purifier_stub(B, "Room B", "aa02")]
+    with ExitStack() as stack:
+        for p in _setup_patches(cloud, stubs):
+            stack.enter_context(p)
+        stack.enter_context(patch("custom_components.winix.Helpers.login", side_effect=Exception("offline")))
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.runtime_data.update_interval == timedelta(seconds=120)

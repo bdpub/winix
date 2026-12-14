@@ -169,6 +169,13 @@ How to read a drop to Low: start from `before` (for example Auto at sleep airflo
   outcome `failed` with reason `rate_limited`), with nothing sent. The fans' `rate_limited` attribute is true meanwhile
   (diagnostics: reason, since, next try); purifiers turn unavailable after three missed polls. The log says it once when
   it starts and once when Winix answers again.
+- **Fewer requests (2.0.3-bd.8-beta.2).** A poll is one request per purifier (its state); the connection status
+  ("is it online?") is asked every 15 minutes and after any trouble, so an unplugged purifier shows as unavailable
+  within 15 minutes; one purifier's per poll, in turn (2.0.3-bd.8-beta.3). Each back-off also doubles the poll
+  interval (60 → 120 → 240 → 480 s at most). After a whole day without one it halves again, down to the configured
+  interval, but never below an interval that stayed clean for a day when the one below it was limited (that floor is
+  tried again after a week). The learned interval and a running back-off are kept across restarts
+  (`.storage/winix.backoff`). Diagnostics show `poll_interval_now`.
 - A purifier **disabled in Home Assistant** (Settings → Devices → the purifier → Disable) is not polled at all.
 - If devices are added/removed, then you would have to reload the integration.
 

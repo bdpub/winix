@@ -336,7 +336,7 @@ async def test_failed_polls_counted_and_traced_in_window(
     """A failed poll is counted, and recorded with its error during a window."""
     trace = living(entry).trace
     cloud.rules.append(
-        Rule(lambda r: r.kind == "conn" and r.device == LIVING, status=503)
+        Rule(lambda r: r.kind != "ctrl" and r.device == LIVING, status=503)
     )
 
     await set_percentage(hass, 75, Context())

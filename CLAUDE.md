@@ -22,7 +22,11 @@ steps down after recovery), then one probe (only its success ends it; every requ
 `finally`, so a cancelled or unreadable probe can't jam it); the gate lives in `hass.data` per account, so set-up
 retries during a limit raise ConfigEntryNotReady without a request, and the device list is gated too; commands
 fail with code `rate_limited` (the machine's failed outcome carries `reason`); the fans' `rate_limited` attribute;
-poll interval 60 s by default with an options flow; devices disabled in HA's device registry aren't polled; poll
+poll interval 60 s by default with an options flow; bd.8-beta.2: a poll is the state request alone, the
+connection status every 15 min and after trouble (`CONNECTION_CHECK_S`), and the interval doubles per back-off (cap
+8 min); bd.8-beta.3: one connection check per round (round-robin; the gate's skipped polls aren't trouble), the
+interval halves only after a clean day and not below a day-clean floor (retried weekly), and the gate's state is
+saved in a Store (`winix.backoff`, keyed by a hash of the login) across restarts; devices disabled in HA's device registry aren't polled; poll
 failures logged when they start, not per poll. Tests: transition table, Hypothesis state machines (`hypothesis` in the test
 image), replays of scrubbed real traces (`tests/fixtures/traces.json`: neutral names, relative times) (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
 Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal

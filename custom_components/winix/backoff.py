@@ -98,6 +98,45 @@ class CloudGate:
         self.in_a_row = 0  # overload failures in a row (5xx / timeouts) while normal
         self._ended_at: float | None = None  # when the last back-off ended (monotonic)
         self.on_change: Callable[[], None] | None = None  # called when backing off starts or ends
+        # The manager's adaptive poll interval, kept here so it outlives a reload (manager.py) and
+        # saved so it outlives a restart (backoff_store.py). Times are epoch seconds.
+        self.slow_level = 0
+        self.clean_since: float | None = None  # since when no back-off
+        self.safe_level: int | None = None  # the last level that stayed clean for CLEAN_STEP_DOWN_S
+        self.floor_level = 0  # never step below this (a clean level whose next step down was limited)
+        self.floor_at: float | None = None  # when the floor was set (retried after FLOOR_RETRY_S)
+
+    def to_store(self) -> dict[str, Any]:
+        """The state worth keeping across a restart: the learned interval and any back-off."""
+        left = self.wait_left() if self.until is not None else None
+        return {
+            "slow_level": self.slow_level,
+            "clean_since": self.clean_since,
+            "safe_level": self.safe_level,
+            "floor_level": self.floor_level,
+            "floor_at": self.floor_at,
+            "level": self.level,
+            "reason": self.reason,
+            "since": self.since,
+            "until": self._wall() + left if left is not None else None,
+            "saved": self._wall(),
+        }
+
+    def from_store(self, data: dict[str, Any]) -> None:
+        """Restore what to_store() kept; a back-off still running goes on until its end."""
+        self.slow_level = int(data.get("slow_level") or 0)
+        self.clean_since = data.get("clean_since")
+        self.safe_level = data.get("safe_level")
+        self.floor_level = int(data.get("floor_level") or 0)
+        self.floor_at = data.get("floor_at")
+        self.level = int(data.get("level") or 0)
+        until = data.get("until")
+        if isinstance(until, (int, float)) and until > self._wall():
+            wait = until - self._wall()
+            self.until = self._clock() + wait
+            self.next_try = until
+            self.reason = data.get("reason") or "http_429"
+            self.since = data.get("since")
 
     @property
     def backing_off(self) -> bool:

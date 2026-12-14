@@ -37,6 +37,7 @@ async def async_get_config_entry_diagnostics(
     return {
         "v": manager.integration_version,
         "scan_interval": manager.scan_interval,
+        "poll_interval_now": manager.current_interval,
         **manager.gate.as_diagnostics(),
         "devices": devices,
     }
