@@ -8,6 +8,7 @@ from winix import auth
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 
 from .const import LOGGER, WINIX_AUTH_RESPONSE, WINIX_DOMAIN, WINIX_NAME
@@ -23,10 +24,42 @@ AUTH_DATA_SCHEMA = vol.Schema(
 )
 
 
+SCAN_INTERVAL_MIN = 30
+SCAN_INTERVAL_MAX = 900
+
+
+class WinixOptionsFlow(config_entries.OptionsFlow):
+    """Options: the poll interval (2.0.3-bd.8; default 60 s, every device of the account each time)."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Show and save the poll interval."""
+        from . import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL  # noqa: PLC0415 (import cycle)
+
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        current = self.config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SCAN_INTERVAL, default=current): vol.All(
+                        vol.Coerce(int), vol.Range(min=SCAN_INTERVAL_MIN, max=SCAN_INTERVAL_MAX)
+                    )
+                }
+            ),
+        )
+
+
 class WinixFlowHandler(config_entries.ConfigFlow, domain=WINIX_DOMAIN):
     """Config flow handler."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> WinixOptionsFlow:
+        """Return the options flow (the poll interval)."""
+        return WinixOptionsFlow()
 
     def __init__(self) -> None:
         """Start a config flow."""

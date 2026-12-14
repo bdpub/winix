@@ -157,7 +157,19 @@ How to read a drop to Low: start from `before` (for example Auto at sleep airflo
 
 ### General Notes
 
-- For all device types, the data is fetched every 30 seconds.
+- For all device types, the data is fetched every 60 seconds (bd fork, 2.0.3-bd.8; was 30): **Settings → Devices &
+  services → Winix → Configure** changes it (30–900 s). Every purifier on the account is asked each time, so Winix's
+  per-account limit is reached sooner with more purifiers.
+- **Rate limits (bd fork, 2.0.3-bd.8).** When Winix answers HTTP 429 (or 5xx / timeouts three times in a row), the
+  integration stops asking for every purifier on the account: no polls, no extra polls after a command, no commands.
+  It waits 1, 2, 4 … minutes (at most 15; a longer `Retry-After` is honoured, a shorter one never shortens it), then
+  makes one test request; polling resumes after that request succeeds. The wait is kept across reloads and set-up
+  retries: re-enabling or restarting during a limit sends nothing (not even the sign-in or the device list) until it
+  is over. A command during the wait fails at once (`winix.set_state` error `rate_limited`, command
+  outcome `failed` with reason `rate_limited`), with nothing sent. The fans' `rate_limited` attribute is true meanwhile
+  (diagnostics: reason, since, next try); purifiers turn unavailable after three missed polls. The log says it once when
+  it starts and once when Winix answers again.
+- A purifier **disabled in Home Assistant** (Settings → Devices → the purifier → Disable) is not polled at all.
 - If devices are added/removed, then you would have to reload the integration.
 
 - Winix **does not support** simultaneous login from multiple devices. If you logged into the mobile app after configuring HomeAssistant, then the HomeAssistant session gets flagged as invalid and vice-versa.

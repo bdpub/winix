@@ -110,6 +110,7 @@ class Request:
     t0: int
     ok: bool
     resend: bool = False
+    code: str | None = None  # a failed attempt's code (http_<status>, timeout, rate_limited, ...)
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,7 @@ class Machine:
     busy_since: int | None = None  # when the command started (liveness)
     last_request_t0: int | None = None  # the device's last request, any kind
     reported: str | None = None  # what the report that led to a resend showed
+    fail_code: str | None = None  # the last failed attempt's code while sending (the failed outcome's reason)
 
 
 def _record(
@@ -252,6 +254,7 @@ def _settle(
     actions: list[Action],
     reported: str | None = None,
     made_ms: int | None = None,
+    reason: str | None = None,
 ) -> Machine:
     new = replace(
         machine,
@@ -259,6 +262,7 @@ def _settle(
         outcome=outcome,
         sent=(),
         busy_since=None,
+        fail_code=None,
     )
     actions.append(
         _record(
@@ -270,6 +274,7 @@ def _settle(
             expected=machine.expected.as_text() if machine.expected else None,
             reported=reported,
             made_ms=made_ms,
+            reason=reason,
         )
     )
     if machine.phase in (VERIFYING, RESENDING):
@@ -293,11 +298,13 @@ def _start_sending(
     event: str,
     actions: list[Action],
     first: tuple[str, str, int, bool] | None = None,
+    code: str | None = None,
 ) -> Machine:
     new = Machine(
         phase=SENDING,
         cmd=cmd,
         sent=(first,) if first else (),
+        fail_code=code if first is not None and not first[3] else None,
         busy_since=now_ms,
         last_request_t0=machine.last_request_t0,
     )
@@ -373,21 +380,25 @@ def step(
             return machine, actions  # judged at ResendDone
         attempt = (event.attr, event.value, event.t0, event.ok)
         if phase == SENDING and event.cmd == machine.cmd:
-            return replace(machine, sent=(*machine.sent, attempt)), actions
+            return replace(
+                machine,
+                sent=(*machine.sent, attempt),
+                fail_code=machine.fail_code if event.ok else event.code,
+            ), actions
         if phase in (VERIFYING, RESENDING):
             if event.attr not in STATE_ATTRS:
                 return machine, actions  # PlasmaWave-only: the verify goes on
             _supersede(machine, now_ms, actions)
             return (
                 _start_sending(
-                    machine, now_ms, event.cmd, SUPERSEDED, actions, attempt
+                    machine, now_ms, event.cmd, SUPERSEDED, actions, attempt, event.code
                 ),
                 actions,
             )
         # idle or settled (or another command's request): a command that wasn't announced as
         # intending a state change, now sending
         return _start_sending(
-            machine, now_ms, event.cmd, "command", actions, attempt
+            machine, now_ms, event.cmd, "command", actions, attempt, event.code
         ), actions
 
     if isinstance(event, CommandEnd):
@@ -400,10 +411,12 @@ def step(
         any_failed = not all(finals.values())
         if expected is None:
             outcome = FAILED if any_failed else SENT
-            return _settle(machine, now_ms, "end", outcome, actions), actions
+            reason = machine.fail_code if any_failed else None
+            return _settle(machine, now_ms, "end", outcome, actions, reason=reason), actions
         if not ok:
             return _settle(
-                replace(machine, expected=expected), now_ms, "end", FAILED, actions
+                replace(machine, expected=expected), now_ms, "end", FAILED, actions,
+                reason=machine.fail_code,
             ), actions
         since = max(t0 for _a, _v, t0, _o in machine.sent)
         new = replace(

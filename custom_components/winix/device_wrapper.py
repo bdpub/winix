@@ -9,6 +9,7 @@ from typing import Any
 
 import aiohttp
 
+from .backoff import RATE_LIMITED, CloudGate
 from .const import (
     AC_POWER_DRYING,
     AIRFLOW_SLEEP,
@@ -206,7 +207,9 @@ def _trace_guarded(call: Callable[..., Any], *args: Any) -> None:
 
 
 def _error_code(err: BaseException) -> str:
-    """Return a short code for a failed poll: timeout, http_<status>, connection or error."""
+    """Return a short code for a failed poll: rate_limited, timeout, http_<status>, connection or error."""
+    if getattr(err, "code", None) == RATE_LIMITED:
+        return RATE_LIMITED
     cause = err.__cause__
     if isinstance(err, TimeoutError) or isinstance(cause, TimeoutError):
         return "timeout"
@@ -308,6 +311,31 @@ class WinixDeviceWrapper:
         # Set by the manager: schedule one poll of this device after a delay; returns a canceller
         self.schedule_poll: Callable[[float], Callable[[], None]] | None = None
 
+    @property
+    def gate(self) -> CloudGate | None:
+        """The account-wide back-off this device's requests go through (set by the manager)."""
+        return self._driver.gate
+
+    @gate.setter
+    def gate(self, gate: CloudGate | None) -> None:
+        self._driver.gate = gate
+
+    @property
+    def rate_limited(self) -> bool:
+        """Return True while the account backs off (nothing is sent: see backoff.py)."""
+        gate = self._driver.gate
+        return gate is not None and gate.backing_off
+
+    def poll_skipped(self) -> None:
+        """A poll not made because the account backs off: counted as a failed poll (no request).
+
+        The device keeps its last state and turns unavailable only after a few in a row, as for any
+        failed poll (Air control treats an unavailable purifier as silent).
+        """
+        self._failed_polls += 1
+        _trace_guarded(self.trace.poll_failed, RATE_LIMITED)
+        self._event(cs.Poll(False))
+
     def _on_request(self, **record: Any) -> None:
         """Note each control request's start and result; feed the state machine; trace it."""
         self._requests += 1
@@ -322,6 +350,7 @@ class WinixDeviceWrapper:
                     record["t0"],
                     self._last_request_ok,
                     resend=self._resending,
+                    code=None if self._last_request_ok else str(record.get("result")),
                 )
             )
         _trace_guarded(lambda: self.trace.request(**record))

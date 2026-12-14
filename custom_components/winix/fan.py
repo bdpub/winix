@@ -57,6 +57,7 @@ ATTR_COMMAND_STATE = "command_state"
 ATTR_COMMAND_OUTCOME = "command_outcome"
 ATTR_COMMAND_ID = "command_id"
 ATTR_STATE_SOURCE = "state_source"
+ATTR_RATE_LIMITED = "rate_limited"
 ATTR_ON = "on"
 ATTR_MODE = "mode"
 ATTR_PLASMAWAVE = "plasmawave"
@@ -264,7 +265,9 @@ class WinixPurifier(WinixEntity, FanEntity):
         command_state / command_outcome / command_id: the last command's state (sending,
         verifying, resending, settled), how it ended (sent, confirmed, changed, not_applied,
         no_report, failed) and its context id (command_state.py). They ride on the writes that end
-        a fan action and on polls: no write of their own.
+        a fan action and on polls: no write of their own. rate_limited: true while Winix
+        rate-limits the account and nothing is sent (2.0.3-bd.8, backoff.py); it changes only when
+        that starts or ends.
         """
         state = self.device_wrapper.get_state()
         return {
@@ -275,6 +278,7 @@ class WinixPurifier(WinixEntity, FanEntity):
             ATTR_COMMAND_STATE: self.device_wrapper.command_state,
             ATTR_COMMAND_OUTCOME: self.device_wrapper.command_outcome,
             ATTR_COMMAND_ID: self.device_wrapper.command_id,
+            ATTR_RATE_LIMITED: self.device_wrapper.rate_limited,
         }
 
     @property

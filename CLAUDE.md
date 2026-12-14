@@ -15,7 +15,15 @@ request's start; bd.7 (issue #35): a per-device command state machine (`command_
 feeds it events and carries out its actions): speed and Auto commands verified, `confirmed` / `changed` (wrong
 report made > 10 s after the request) / `not_applied` / `no_report` / `sent` / `failed`, one resend, an extra poll
 5 s after a verified command, fan attributes `command_state` / `command_outcome` / `command_id`; a PlasmaWave-only
-command no longer supersedes a verify. Tests: transition table, Hypothesis state machines (`hypothesis` in the test
+command no longer supersedes a verify; bd.8 (Winix rate-limited the account: HTTP 429 on every poll): an account-wide
+back-off (`backoff.py`, one `CloudGate` per entry in the manager, every request in `driver.py` goes through it) on 429
+or 3 overloads in a row: nothing sent while waiting (1, 2, 4 … min, cap 15, at least a longer Retry-After; the level
+steps down after recovery), then one probe (only its success ends it; every request holds a `Ticket` released in a
+`finally`, so a cancelled or unreadable probe can't jam it); the gate lives in `hass.data` per account, so set-up
+retries during a limit raise ConfigEntryNotReady without a request, and the device list is gated too; commands
+fail with code `rate_limited` (the machine's failed outcome carries `reason`); the fans' `rate_limited` attribute;
+poll interval 60 s by default with an options flow; devices disabled in HA's device registry aren't polled; poll
+failures logged when they start, not per poll. Tests: transition table, Hypothesis state machines (`hypothesis` in the test
 image), replays of scrubbed real traces (`tests/fixtures/traces.json`: neutral names, relative times) (`trace.py`, `diagnostics.py`). Tests: `scripts/test.sh` (Docker; plain `pytest` inside, settings in `pyproject.toml`); the fake
 Winix cloud is `tests/fake_cloud.py`. Keep changes small and reviewable, so they could go upstream. Public repo: no personal
 data.

@@ -56,5 +56,16 @@
         }
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Winix polling",
+        "description": "How often Home Assistant asks Winix's cloud for every purifier on the account. Winix limits how often an account may ask; below 60 s it may stop answering for a while.",
+        "data": {
+          "scan_interval": "Poll interval (seconds)"
+        }
+      }
+    }
   }
 }

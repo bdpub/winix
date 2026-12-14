@@ -25,6 +25,7 @@ async def async_get_config_entry_diagnostics(
                 "model_id": stub.model_id,
                 "sw_version": stub.sw_version,
                 "available": wrapper.is_available,
+                "polled": manager.device_enabled(wrapper),  # False: disabled in Home Assistant
                 "failed_polls_in_a_row": wrapper.failed_polls,
                 "state_source": wrapper.state_source,
                 "command_state": wrapper.command_state,
@@ -33,4 +34,9 @@ async def async_get_config_entry_diagnostics(
                 **wrapper.trace.as_diagnostics(),
             }
         )
-    return {"v": manager.integration_version, "devices": devices}
+    return {
+        "v": manager.integration_version,
+        "scan_interval": manager.scan_interval,
+        **manager.gate.as_diagnostics(),
+        "devices": devices,
+    }

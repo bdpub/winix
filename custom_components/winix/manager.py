@@ -4,11 +4,14 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from functools import partial
 
+import aiohttp
+
 from winix import WinixAccount, auth
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HassJob, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import (
@@ -17,10 +20,12 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 
+from .backoff import CloudGate
 from .const import LOGGER, WINIX_DOMAIN
 from .trace import EVENT_TYPE as TRACE_EVENT_TYPE
 from .device_wrapper import WinixDeviceWrapper, async_run_exclusive
-from .helpers import Helpers
+from .driver import WinixRateLimited
+from .helpers import Helpers, WinixException
 from .model import ModelsInfo
 
 STATE_REFRESH_DELAY = 4
@@ -115,6 +120,7 @@ class WinixManager(DataUpdateCoordinator):
         auth_response: auth.WinixAuthResponse,
         scan_interval: int,
         client,
+        gate: CloudGate | None = None,
     ) -> None:
         """Initialize the manager."""
 
@@ -127,6 +133,12 @@ class WinixManager(DataUpdateCoordinator):
         self.models: ModelsInfo = ModelsInfo()
         # This integration's running version (manifest), set at setup; constant while loaded.
         self.integration_version: str | None = None
+        self.scan_interval = scan_interval
+        # The account-wide back-off (2.0.3-bd.8): every device's requests go through it. Its changes
+        # (backing off, answering again) rewrite every entity (the fans' rate_limited attribute).
+        # One per Winix account, kept across set-up attempts and reloads (passed in from hass.data).
+        self.gate = gate if gate is not None else CloudGate(logger=LOGGER)
+        self.gate.on_change = self._gate_changed
 
         super().__init__(
             hass,
@@ -136,6 +148,22 @@ class WinixManager(DataUpdateCoordinator):
             config_entry=entry,
         )
 
+    def _gate_changed(self) -> None:
+        """Backing off started or ended: rewrite the entities (rate_limited)."""
+        self.async_update_listeners()
+
+    def device_enabled(self, wrapper: WinixDeviceWrapper) -> bool:
+        """Return False if the owner disabled this device in Home Assistant (it isn't polled)."""
+        registry = dr.async_get(self.hass)
+        identifier = (WINIX_DOMAIN, wrapper.device_stub.mac.lower())
+        if hasattr(registry, "async_get_device_by_identifier"):  # newer Home Assistant
+            device = registry.async_get_device_by_identifier(
+                identifier, self.config_entry.entry_id
+            )
+        else:
+            device = registry.async_get_device(identifiers={identifier})
+        return device is None or device.disabled_by is None
+
     async def _async_update_data(self) -> None:
         """Fetch the latest data from the source. This overrides the method in DataUpdateCoordinator.
 
@@ -143,27 +171,47 @@ class WinixManager(DataUpdateCoordinator):
         A failed device keeps its last state and turns unavailable only after a few failures in a
         row (WinixDeviceWrapper.is_available). Only the first refresh fails as a whole (if no device
         could be polled), so that setup is retried.
+
+        2.0.3-bd.8: a device disabled in Home Assistant isn't polled; while the account backs off
+        nothing is polled, except the one probe once the wait is over (backoff.py). A device's
+        failures are logged when they start and when it turns unavailable, not every poll.
         """
 
-        LOGGER.info("Updating devices")
-        failed = 0
+        LOGGER.debug("Updating devices")
+        failed = polled = 0
         for device_wrapper in self._device_wrappers:
+            if not self.device_enabled(device_wrapper):
+                continue
+            if self.gate.backing_off and not self.gate.can_probe():
+                device_wrapper.poll_skipped()
+                continue
+            polled += 1
+            was_available = device_wrapper.is_available
             try:
                 await device_wrapper.update()
             except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except
                 failed += 1
-                LOGGER.warning(
-                    "%s: poll failed (%d in a row%s): %s",
-                    device_wrapper.device_stub.alias,
-                    device_wrapper.failed_polls,
-                    "" if device_wrapper.is_available else ", unavailable",
-                    err,
-                    exc_info=not isinstance(err, HomeAssistantError),
-                )
+                if self.gate.backing_off:
+                    continue  # the gate logs its own start and end
+                if device_wrapper.failed_polls == 1 or (was_available and not device_wrapper.is_available):
+                    LOGGER.warning(
+                        "%s: poll failed (%d in a row%s): %s",
+                        device_wrapper.device_stub.alias,
+                        device_wrapper.failed_polls,
+                        "" if device_wrapper.is_available else ", unavailable",
+                        err,
+                        exc_info=not isinstance(err, HomeAssistantError),
+                    )
+                else:
+                    LOGGER.debug("%s: poll failed again: %s", device_wrapper.device_stub.alias, err)
+            else:
+                if not was_available and device_wrapper.is_available:
+                    LOGGER.info("%s: polls work again", device_wrapper.device_stub.alias)
 
-        if failed and failed == len(self._device_wrappers) and not self._polled_once:
+        if failed and failed == polled and not self._polled_once:
             raise UpdateFailed("No Winix device could be polled")
-        self._polled_once = True
+        if polled:
+            self._polled_once = True
 
     def update_features(self) -> None:
         """Update the supported features based on the current state."""
@@ -184,7 +232,26 @@ class WinixManager(DataUpdateCoordinator):
         uuid = WinixAccount(token).get_uuid()
 
         # Don't log the failure exceptions here, they are logged in the caller. Just raise them up.
-        device_stubs = await Helpers.get_device_stubs(self._client, token, uuid)
+        # The device list goes through the back-off too (2.0.3-bd.8): a set-up retried during a rate
+        # limit sends nothing until the wait is over.
+        ticket = self.gate.enter()
+        if ticket is None:
+            raise WinixRateLimited("Not sent: Winix is rate-limiting this account (device list)")
+        try:
+            device_stubs = await Helpers.get_device_stubs(self._client, token, uuid)
+        except WinixException as err:
+            self.gate.failed(f"http_{err.http_status}" if err.http_status else "error", None, ticket)
+            raise
+        except TimeoutError:
+            self.gate.failed("timeout", None, ticket)
+            raise
+        except aiohttp.ClientError:
+            self.gate.failed("connection", None, ticket)
+            raise
+        else:
+            self.gate.ok(ticket)
+        finally:
+            self.gate.leave(ticket)
 
         # boto3 call must run in an executor thread (synchronous I/O).
         identity_id = await self.hass.async_add_executor_job(
@@ -209,6 +276,7 @@ class WinixManager(DataUpdateCoordinator):
                     )
                     raise
 
+                wrapper.gate = self.gate
                 wrapper.trace.on_window_closed = self._fire_trace_event
                 wrapper.trace.version = self.integration_version
                 wrapper.schedule_poll = partial(self._schedule_device_poll, wrapper)
@@ -231,7 +299,14 @@ class WinixManager(DataUpdateCoordinator):
         )
 
     async def async_poll_device(self, wrapper: WinixDeviceWrapper) -> None:
-        """Poll one device now and update its entities (failures are counted as usual)."""
+        """Poll one device now and update its entities (failures are counted as usual).
+
+        Its requests go through the same account-wide gate as every poll and command: not made
+        while the account backs off (the verify then ends with no report), nor for a device disabled
+        in Home Assistant.
+        """
+        if (self.gate.backing_off and not self.gate.can_probe()) or not self.device_enabled(wrapper):
+            return
         try:
             await wrapper.update()
         except Exception as err:  # noqa: BLE001 # pylint: disable=broad-except

@@ -158,6 +158,7 @@ def test_device_attributes(hass: HomeAssistant) -> None:
     device_wrapper.command_state = None
     device_wrapper.command_outcome = None
     device_wrapper.command_id = None
+    device_wrapper.rate_limited = False
 
     coordinator = Mock()
     coordinator.integration_version = "2.0.3-bd.6-beta.2"
@@ -170,6 +171,7 @@ def test_device_attributes(hass: HomeAssistant) -> None:
         "command_state": None,
         "command_outcome": None,
         "command_id": None,
+        "rate_limited": False,
     }
 
     device_wrapper.get_state = Mock(return_value={ATTR_AIRFLOW: AIRFLOW_SLEEP})
@@ -178,6 +180,7 @@ def test_device_attributes(hass: HomeAssistant) -> None:
     device_wrapper.command_state = "settled"
     device_wrapper.command_outcome = "confirmed"
     device_wrapper.command_id = "01ABC"
+    device_wrapper.rate_limited = True
     assert device.extra_state_attributes == {
         ATTR_AIRFLOW: AIRFLOW_SLEEP,
         "state_source": "poll",
@@ -186,6 +189,7 @@ def test_device_attributes(hass: HomeAssistant) -> None:
         "command_state": "settled",
         "command_outcome": "confirmed",
         "command_id": "01ABC",
+        "rate_limited": True,
     }
 
 

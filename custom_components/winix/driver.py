@@ -11,6 +11,7 @@ import aiohttp
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .backoff import RATE_LIMITED, CloudGate, Ticket, parse_retry_after
 from .const import (
     AC_MODE_AUTO,
     AC_MODE_COOL,
@@ -66,6 +67,12 @@ class WinixTransientError(HomeAssistantError):
     """Raised for transient network errors that may resolve on retry."""
 
 
+class WinixRateLimited(WinixTransientError):
+    """A request the account-wide back-off refused (nothing was sent)."""
+
+    code = RATE_LIMITED
+
+
 class WinixCommandError(HomeAssistantError):
     """A command request failed; code says how (timeout, connection, http_<status>)."""
 
@@ -115,6 +122,70 @@ class WinixDriver:
         self.on_request: Callable[..., None] | None = None
         # The last state report's own metadata (creationTime in epoch ms, rssi), from get_states.
         self.last_report: dict[str, Any] = {}
+        # The account-wide back-off (2.0.3-bd.8), shared by every device of the entry; None: no gating.
+        self.gate: CloudGate | None = None
+
+    def _gate_enter(self) -> Ticket | None:
+        """A ticket for one request, or None if the back-off refuses it (see backoff.CloudGate)."""
+        return Ticket() if self.gate is None else self.gate.enter()
+
+    def _gate_ok(self, ticket: Ticket) -> None:
+        if self.gate is not None:
+            self.gate.ok(ticket)
+
+    def _gate_failed(self, err: BaseException, ticket: Ticket) -> None:
+        """Tell the gate how a request failed: http_<status> (with Retry-After), timeout, connection, bad_body."""
+        if self.gate is None:
+            return
+        retry_after = None
+        if isinstance(err, aiohttp.ClientResponseError):
+            code = f"http_{err.status}"
+            headers = getattr(err, "headers", None) or {}
+            retry_after = parse_retry_after(headers.get("Retry-After"), time.time())
+        elif isinstance(err, TimeoutError):
+            code = "timeout"
+        elif isinstance(err, aiohttp.ClientError):
+            code = "connection"
+        else:
+            code = "bad_body"
+        self.gate.failed(code, retry_after, ticket)
+
+    def _gate_leave(self, ticket: Ticket) -> None:
+        """Always, after a request: one that got no outcome (cancelled) frees the probe slot."""
+        if self.gate is not None:
+            self.gate.leave(ticket)
+
+    async def _gated_json(self, url: str, what: str, error: type[HomeAssistantError]) -> Any:
+        """GET url through the gate and return its JSON; error (with what) on failure.
+
+        The gate hears how every request ended: answered, failed (an HTTP error, a timeout, a body
+        that isn't JSON) or neither (cancelled: leave() in the finally).
+        """
+        ticket = self._gate_enter()
+        if ticket is None:
+            raise WinixRateLimited(f"Not sent: Winix is rate-limiting this account ({what})")
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                response = await self._client.get(url)
+                response.raise_for_status()
+                json = await response.json()
+        except aiohttp.ClientResponseError as err:
+            self._gate_failed(err, ticket)
+            raise error(f"Failed to download {what}: HTTP {err.status}") from err
+        except aiohttp.ClientError as err:
+            self._gate_failed(err, ticket)
+            raise error(f"Error communicating with Winix: {err}") from err
+        except TimeoutError as err:
+            self._gate_failed(err, ticket)
+            raise error("Timeout communicating with Winix") from err
+        except ValueError as err:  # a body that isn't JSON (an overloaded cloud's error page)
+            self._gate_failed(err, ticket)
+            raise error(f"Unreadable {what} from Winix") from err
+        else:
+            self._gate_ok(ticket)
+        finally:
+            self._gate_leave(ticket)
+        return json
 
     def _trace_request(
         self,
@@ -171,16 +242,25 @@ class WinixDriver:
         for attempt in range(2):
             t0 = int(time.time() * 1000)
             started = time.monotonic()
+            ticket = self._gate_enter()
+            if ticket is None:
+                # backing off (2.0.3-bd.8): nothing is sent; the command fails cleanly, no retry
+                self._trace_request(attr, value, t0, started, RATE_LIMITED, None)
+                raise WinixCommandError(
+                    "Not sent: Winix is rate-limiting this account", RATE_LIMITED
+                )
             try:
                 async with asyncio.timeout(REQUEST_TIMEOUT):
                     response = await self._client.get(url)
                     response.raise_for_status()
                     raw_resp = await response.text()
                 LOGGER.debug("_rpc_attr response=%s", raw_resp)
+                self._gate_ok(ticket)
                 self._trace_request(
                     attr, value, t0, started, "ok", response.status, raw_resp
                 )
             except aiohttp.ClientResponseError as err:
+                self._gate_failed(err, ticket)
                 self._trace_request(
                     attr, value, t0, started, f"http_{err.status}", err.status
                 )
@@ -199,17 +279,21 @@ class WinixDriver:
                 ) from err
 
             except aiohttp.ClientError as err:
+                self._gate_failed(err, ticket)
                 self._trace_request(attr, value, t0, started, "connection", None)
                 raise WinixCommandError(
                     f"Error communicating with Winix: {err}", "connection"
                 ) from err
             except TimeoutError as err:
+                self._gate_failed(err, ticket)
                 self._trace_request(attr, value, t0, started, "timeout", None)
                 raise WinixCommandError(
                     "Timeout communicating with Winix", "timeout"
                 ) from err
             else:
                 return
+            finally:
+                self._gate_leave(ticket)
 
     async def control(self, category: str, state_key: str) -> None:
         """Control the device using semantic category/state names."""
@@ -237,21 +321,11 @@ class WinixDriver:
         self.last_report = {}
 
         # First get the device connection status, and if connected, then get the device state data. If not connected, return empty dicts.
-        try:
-            async with asyncio.timeout(REQUEST_TIMEOUT):
-                response = await self._client.get(
-                    self.CONNECTION_STATE_URL.format(deviceid=self.device_id)
-                )
-                response.raise_for_status()
-                json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            raise WinixTransientError(
-                f"Failed to download connection status data: HTTP {err.status}"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise WinixTransientError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise WinixTransientError("Timeout communicating with Winix") from err
+        json = await self._gated_json(
+            self.CONNECTION_STATE_URL.format(deviceid=self.device_id),
+            "connection status data",
+            WinixTransientError,
+        )
 
         try:
             LOGGER.debug(json)
@@ -265,21 +339,9 @@ class WinixDriver:
         if connected_payload != "Y":
             return {}, {}, False
 
-        try:
-            async with asyncio.timeout(REQUEST_TIMEOUT):
-                response = await self._client.get(
-                    self.STATE_URL.format(deviceid=self.device_id)
-                )
-                response.raise_for_status()
-                json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            raise WinixTransientError(
-                f"Failed to download data: HTTP {err.status}"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise WinixTransientError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise WinixTransientError("Timeout communicating with Winix") from err
+        json = await self._gated_json(
+            self.STATE_URL.format(deviceid=self.device_id), "data", WinixTransientError
+        )
 
         # pylint: disable=pointless-string-statement
         """
@@ -514,21 +576,9 @@ class AirPurifierDriver(WinixDriver):
 
         This raises HomeAssistantError on communication errors
         """
-        try:
-            async with asyncio.timeout(REQUEST_TIMEOUT):
-                response = await self._client.get(
-                    self.PARAM_URL.format(deviceid=self.device_id)
-                )
-                response.raise_for_status()
-                json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            raise HomeAssistantError(
-                f"Failed to download data: HTTP {err.status}"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise HomeAssistantError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise HomeAssistantError("Timeout communicating with Winix") from err
+        json = await self._gated_json(
+            self.PARAM_URL.format(deviceid=self.device_id), "data", HomeAssistantError
+        )
 
         # pylint: disable=pointless-string-statement
         """

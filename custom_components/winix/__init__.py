@@ -39,7 +39,9 @@ from .const import (
     WINIX_NAME,
     __min_ha_version__,
 )
+from .backoff import CloudGate
 from .device_wrapper import WinixDeviceWrapper
+from .driver import WinixRateLimited
 from .helpers import Helpers, WinixException
 from .manager import WinixManager
 
@@ -55,7 +57,9 @@ SUPPORTED_PLATFORMS = [
     Platform.SELECT,
     Platform.SWITCH,
 ]
-DEFAULT_SCAN_INTERVAL: Final = 30
+# 2.0.3-bd.8: 60 s (was 30): Winix rate-limits an account polled every 30 s with several devices. An option.
+DEFAULT_SCAN_INTERVAL: Final = 60
+CONF_SCAN_INTERVAL: Final = "scan_interval"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> bool:
@@ -75,6 +79,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
         return False
 
     user_input = entry.data
+
+    # The account's back-off (2.0.3-bd.8), kept across set-up attempts and reloads: while Winix
+    # rate-limits the account, a retried set-up sends nothing (not even the sign-in or device list)
+    # until the wait is over.
+    gates: dict[str, CloudGate] = hass.data.setdefault(WINIX_DOMAIN, {}).setdefault("gates", {})
+    account = str(user_input.get(CONF_USERNAME, entry.entry_id)).strip().lower()
+    gate = gates.setdefault(account, CloudGate(logger=LOGGER))
+    if gate.backing_off and not gate.can_probe():
+        raise ConfigEntryNotReady(
+            f"Winix is rate-limiting this account; next try in {max(1, round(gate.wait_left() / 60))} min"
+        )
 
     auth_response_data = user_input.get(WINIX_AUTH_RESPONSE)
     auth_response = (
@@ -106,7 +121,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
     # Grab the client once and pass it around
     client = aiohttp_client.async_get_clientsession(hass)
 
-    manager = WinixManager(hass, entry, auth_response, DEFAULT_SCAN_INTERVAL, client)
+    scan_interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
+    manager = WinixManager(hass, entry, auth_response, scan_interval, client, gate)
     # The running version, read once from the loaded manifest: on the fans and in the traces.
     integration = await async_get_integration(hass, WINIX_DOMAIN)
     manager.integration_version = (
@@ -150,6 +166,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: WinixConfigEntry) -> boo
     manager.update_features()  # Update features after the first refresh to ensure we have the latest state
 
     entry.runtime_data = manager
+    # a changed poll interval (options) takes effect by reloading the entry
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, SUPPORTED_PLATFORMS)
 
     @callback
@@ -220,7 +238,11 @@ async def async_prepare_devices(
 
     try:
         await manager.prepare_devices_wrappers()
+    except WinixRateLimited as err:
+        raise ConfigEntryNotReady(str(err)) from err
     except WinixException as err:
+        if err.http_status == 429:
+            raise ConfigEntryNotReady("Winix is rate-limiting this account (device list)") from err
         # 900:MULTI LOGIN: Same credentials were used to login elwsewhere. We need to
         # login again and get new tokens.
         # 400:The user is not valid.
@@ -345,6 +367,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(WINIX_DOMAIN, service_name)
 
     return unload_ok
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: WinixConfigEntry) -> None:
+    """Reload the entry when its options (the poll interval) change."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 def is_valid_ha_version() -> bool:

@@ -45,25 +45,33 @@ class Rule:
     hang: bool = False  # never answer (the driver's timeout fires)
     gate: asyncio.Event | None = None  # wait for this event, then answer normally
     count: int = 1
+    headers: dict[str, str] | None = None  # with status: the answer's headers (e.g. Retry-After)
+    bad_body: bool = False  # answer 200 with a body that isn't JSON
+
+
+_NOT_JSON = object()
 
 
 class FakeResponse:
     """Just enough of aiohttp.ClientResponse for the driver."""
 
-    def __init__(self, status: int, payload: Any = None) -> None:
+    def __init__(self, status: int, payload: Any = None, headers: dict[str, str] | None = None) -> None:
         """Initialize."""
         self.status = status
         self._payload = payload
+        self.headers = headers or {}
 
     def raise_for_status(self) -> None:
-        """Raise like aiohttp for 4xx/5xx."""
+        """Raise like aiohttp for 4xx/5xx (with the answer's headers, as aiohttp does)."""
         if self.status >= 400:
             raise aiohttp.ClientResponseError(
-                request_info=Mock(), history=(), status=self.status, message="fake"
+                request_info=Mock(), history=(), status=self.status, message="fake", headers=self.headers
             )
 
     async def json(self) -> Any:
-        """Return the JSON body."""
+        """Return the JSON body (a ValueError for a body that isn't JSON, as json.loads gives)."""
+        if self._payload is _NOT_JSON:
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
         return self._payload
 
     async def text(self) -> str:
@@ -217,7 +225,9 @@ class FakeWinixCloud:
                 if rule.hang:
                     await asyncio.Event().wait()
                 if rule.status is not None:
-                    return FakeResponse(rule.status)
+                    return FakeResponse(rule.status, headers=rule.headers)
+                if rule.bad_body:
+                    return FakeResponse(200, _NOT_JSON)
                 break
 
         model = self.models.get(request.device)

@@ -380,6 +380,7 @@ class Helpers:
                     "message": f"Failed to get device list (code-{result_code}). {result_message}.",
                     "result_code": result_code,
                     "result_message": result_message,
+                    "http_status": resp.status,
                 }
             )
 
@@ -409,6 +410,8 @@ class WinixException(HomeAssistantError):
     """Error code."""
     result_message: str = ""
     """Error code message."""
+    http_status: int | None = None
+    """The HTTP status of the answer, when there was one (429: rate-limited)."""
 
     def __init__(self, values: dict) -> None:
         """Create instance of WinixException."""
@@ -417,6 +420,7 @@ class WinixException(HomeAssistantError):
             super().__init__(values.get("message", "Unknown error"))
             self.result_code: str = values.get("result_code", "")
             self.result_message: str = values.get("result_message", "")
+            self.http_status: int | None = values.get("http_status")
         else:
             super().__init__("Unknown error")
 
